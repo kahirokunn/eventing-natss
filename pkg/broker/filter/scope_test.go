@@ -136,6 +136,15 @@ func TestScopedReconcileSubscriptions(t *testing.T) {
 			t.Fatal(err)
 		}
 		triggers.addTrigger(replacement)
+		// Retire the old UID even if the replacement cannot subscribe yet.
+		brokers.addBroker(newTestBroker("namespace-a", "broker-a", constants.BrokerClassName))
+		if err := r.Reconcile(ctx, "namespace-a/trigger-a"); err != nil {
+			t.Fatal(err)
+		}
+		if cm.GetSubscriptionCount() != 0 || r.triggerUIDs["namespace-a/trigger-a"] != string(replacement.UID) {
+			t.Fatal("expected only the replacement UID to be tracked while the Broker is not ready")
+		}
+		brokers.addBroker(newReadyTestBroker("namespace-a", "broker-a", constants.BrokerClassName))
 		if err := r.Reconcile(ctx, "namespace-a/trigger-a"); err != nil {
 			t.Fatal(err)
 		}

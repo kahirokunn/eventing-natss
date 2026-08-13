@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +48,7 @@ import (
 	"knative.dev/pkg/logging"
 	"knative.dev/pkg/observability/semconv"
 
+	brokeroidc "knative.dev/eventing-natss/pkg/broker/oidc"
 	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
 	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
@@ -61,6 +64,10 @@ import (
 var retryMax int32 = 3
 var retryTimeout = "PT1S"
 var retryBackoffDelay = "PT0.5S"
+
+var ErrOIDCTokenUnavailable = errors.New("OIDC token is unavailable")
+
+type audienceTokenSource func(context.Context, string) (string, error)
 
 // TypeExtractorTransformer extracts the CloudEvent type from a message.
 // Copied from channel/jetstream/dispatcher to avoid importing that package
@@ -112,6 +119,13 @@ type TriggerHandler struct {
 	dispatchDuration metric.Float64Histogram
 	processDuration  metric.Float64Histogram
 	dispatchAttempts metric.Int64Counter
+	tokenSource      audienceTokenSource
+}
+
+// setAudienceTokenSource keeps the public constructor compatible while
+// allowing the runtime to inject its context-aware TokenRequest source.
+func (h *TriggerHandler) setAudienceTokenSource(source func(context.Context, string) (string, error)) {
+	h.tokenSource = source
 }
 
 type handlerConfig struct {
@@ -329,13 +343,13 @@ func (h *TriggerHandler) doHandle(ctx context.Context, msg *nats.Msg) {
 		span.SetStatus(codes.Error, err.Error())
 		logger.Errorw("failed to dispatch event",
 			zap.Error(err),
-			zap.Int("response_code", dispatchInfo.ResponseCode),
+			zap.Int("response_code", dispatchResponseCode(dispatchInfo)),
 		)
 		return
 	}
 
 	logger.Debugw("event dispatched successfully",
-		zap.Int("response_code", dispatchInfo.ResponseCode),
+		zap.Int("response_code", dispatchResponseCode(dispatchInfo)),
 	)
 }
 
@@ -344,6 +358,10 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	logger := logging.FromContext(ctx)
 
 	additionalHeaders := tracing.ConvertEventToHttpHeader(event)
+	subscriberHeaders, authErr := h.headersForDestination(ctx, config.subscriber, additionalHeaders)
+	if authErr != nil {
+		return &kncloudevents.DispatchInfo{}, authErr
+	}
 	te := TypeExtractorTransformer("")
 
 	// Get retry number from message metadata
@@ -362,7 +380,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	// Dispatch the message to trigger's destination
 	subscriberRetry, attempt := h.startDispatchAttempt(ctx, config.noRetryConfig)
 	dispatchInfo, err := h.dispatcher.SendEvent(ctx, *event, config.subscriber,
-		kncloudevents.WithHeader(additionalHeaders),
+		kncloudevents.WithHeader(subscriberHeaders),
 		kncloudevents.WithTransformers(&te),
 		kncloudevents.WithRetryConfig(subscriberRetry),
 	)
@@ -378,6 +396,12 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	// timeout is a failed try and follows the same path as other failures.
 	if errors.Is(err, context.Canceled) {
 		return dispatchInfo, err
+	}
+	if errors.Is(err, ErrOIDCTokenUnavailable) {
+		return dispatchInfo, err
+	}
+	if dispatchInfo == nil {
+		dispatchInfo = &kncloudevents.DispatchInfo{}
 	}
 
 	result := determineNatsResult(dispatchInfo.ResponseCode, err)
@@ -396,6 +420,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	// Extract pass-through headers (tracing, knative-*, x-b3-*, etc.) from
 	// the subscriber's response so they are available in every code path.
 	responseHeaders := eventingutils.PassThroughHeaders(dispatchInfo.ResponseHeader)
+	responseHeaders.Del("Authorization")
 
 	// Decorate the active span with the delivery attempt. The span was started
 	// in doHandle; SpanFromContext returns the same one. Per-branch nats.result
@@ -423,7 +448,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 				if replyErr != nil {
 					logger.Errorw("failed to send reply to broker ingress",
 						zap.Error(replyErr),
-						zap.Int("response_code", replyDispatchInfo.ResponseCode),
+						zap.Int("response_code", dispatchResponseCode(replyDispatchInfo)),
 					)
 				}
 			}
@@ -439,7 +464,11 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 		h.recordDispatchAttempt(ctx, attempt, result, err)
 		if lastTry {
 			if config.deadLetterSink != nil {
-				h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
+				dlsHeaders, authErr := h.headersForDestination(ctx, *config.deadLetterSink, additionalHeaders)
+				if authErr != nil {
+					return dispatchInfo, authErr
+				}
+				h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, dlsHeaders, &te)
 				span.SetAttributes(attribute.String("nats.result", "ack_after_dls"))
 			} else {
 				span.SetAttributes(attribute.String("nats.result", "ack_retries_exhausted"))
@@ -466,7 +495,11 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 		// event right away (if configured) and terminate the message.
 		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberPermanent, err)
 		if config.deadLetterSink != nil {
-			h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
+			dlsHeaders, authErr := h.headersForDestination(ctx, *config.deadLetterSink, additionalHeaders)
+			if authErr != nil {
+				return dispatchInfo, authErr
+			}
+			h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, dlsHeaders, &te)
 			span.SetAttributes(attribute.String("nats.result", "term_after_dls"))
 		} else {
 			span.SetAttributes(attribute.String("nats.result", "term"))
@@ -492,7 +525,7 @@ func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudev
 		result = deliveryResultDeadLetterFailure
 		logging.FromContext(ctx).Errorw("failed to send to dead letter sink",
 			zap.Error(err),
-			zap.Int("response_code", info.ResponseCode),
+			zap.Int("response_code", dispatchResponseCode(info)),
 		)
 	}
 	h.recordDispatchAttempt(ctx, attempt, result, err)
@@ -569,6 +602,40 @@ func (h *TriggerHandler) recordDispatchAttempt(ctx context.Context, attempt *dis
 		attrs = append(attrs, otelsemconv.ErrorTypeKey.String(errorType))
 	}
 	h.dispatchAttempts.Add(ctx, 1, h.metricAttrs, metric.WithAttributes(attrs...))
+}
+
+func (h *TriggerHandler) headersForDestination(ctx context.Context, destination duckv1.Addressable, base http.Header) (http.Header, error) {
+	headers := base.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if destination.Audience == nil || *destination.Audience == "" {
+		headers.Del("Authorization")
+		return headers, nil
+	}
+	if h.tokenSource == nil {
+		return nil, fmt.Errorf("%w (%s)", ErrOIDCTokenUnavailable, brokeroidc.AudienceKey(*destination.Audience))
+	}
+	token, err := h.tokenSource(ctx, *destination.Audience)
+	token = strings.TrimSpace(token)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w (%s)", ErrOIDCTokenUnavailable, brokeroidc.AudienceKey(*destination.Audience))
+	}
+	if token == "" {
+		return nil, fmt.Errorf("%w (%s)", ErrOIDCTokenUnavailable, brokeroidc.AudienceKey(*destination.Audience))
+	}
+	headers.Set("Authorization", "Bearer "+token)
+	return headers, nil
+}
+
+func dispatchResponseCode(info *kncloudevents.DispatchInfo) int {
+	if info == nil {
+		return 0
+	}
+	return info.ResponseCode
 }
 
 func eventProcessingDeadlineExceeded(err error) bool {

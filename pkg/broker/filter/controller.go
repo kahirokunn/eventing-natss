@@ -24,6 +24,9 @@ import (
 	"github.com/kelseyhightower/envconfig"
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 
 	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
@@ -31,6 +34,7 @@ import (
 	"knative.dev/pkg/logging"
 	"knative.dev/pkg/system"
 
+	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
 	brokerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/broker"
 	triggerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/trigger"
 
@@ -39,14 +43,16 @@ import (
 )
 
 type envConfig struct {
-	StreamName     string        `envconfig:"STREAM_NAME" required:"true"`
-	PodName        string        `envconfig:"POD_NAME" required:"true"`
-	ContainerName  string        `envconfig:"CONTAINER_NAME" required:"true"`
-	NatsURL        string        `envconfig:"NATS_URL"`
-	NatsConfig     string        `envconfig:"NATS_CONFIG"`
-	FetchBatchSize int           `envconfig:"CONSUMER_FETCH_BATCH_SIZE" default:"0"`
-	FetchTimeout   time.Duration `envconfig:"CONSUMER_FETCH_TIMEOUT" default:"0"`
-	MaxConcurrency int           `envconfig:"CONSUMER_MAX_CONCURRENCY" default:"0"`
+	StreamName            string        `envconfig:"STREAM_NAME" required:"true"`
+	PodName               string        `envconfig:"POD_NAME" required:"true"`
+	ContainerName         string        `envconfig:"CONTAINER_NAME" required:"true"`
+	NatsURL               string        `envconfig:"NATS_URL"`
+	NatsConfig            string        `envconfig:"NATS_CONFIG"`
+	FetchBatchSize        int           `envconfig:"CONSUMER_FETCH_BATCH_SIZE" default:"0"`
+	FetchTimeout          time.Duration `envconfig:"CONSUMER_FETCH_TIMEOUT" default:"0"`
+	MaxConcurrency        int           `envconfig:"CONSUMER_MAX_CONCURRENCY" default:"0"`
+	OIDCServiceAccount    string        `envconfig:"OIDC_SERVICE_ACCOUNT"`
+	OIDCServiceAccountUID string        `envconfig:"OIDC_SERVICE_ACCOUNT_UID"`
 }
 
 // NewController creates a filter controller whose data-plane resources are
@@ -79,14 +85,25 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 	brokerInformer := brokerinformer.Get(ctx)
 
 	// Create consumer manager with optional configuration from environment
+	var tokenSource audienceTokenSource
+	if env.OIDCServiceAccount != "" {
+		if env.OIDCServiceAccountUID == "" {
+			logger.Fatal("OIDC_SERVICE_ACCOUNT_UID is required when OIDC_SERVICE_ACCOUNT is configured")
+		}
+		tokenSource = newTokenRequestAudienceSource(
+			kubeclient.Get(ctx).CoreV1().ServiceAccounts(scope.Namespace),
+			env.OIDCServiceAccount,
+			types.UID(env.OIDCServiceAccountUID),
+		)
+	}
 	consumerConfig := &ConsumerManagerConfig{
-		FetchBatchSize: env.FetchBatchSize,
-		FetchTimeout:   env.FetchTimeout,
-		MaxConcurrency: env.MaxConcurrency,
-		StreamName:     env.StreamName,
+		FetchBatchSize:      env.FetchBatchSize,
+		FetchTimeout:        env.FetchTimeout,
+		MaxConcurrency:      env.MaxConcurrency,
+		StreamName:          env.StreamName,
+		AudienceTokenSource: tokenSource,
 	}
 	consumerManager := NewConsumerManager(ctx, natsConn, js, consumerConfig)
-	r.Attach(consumerManager, natsConn)
 
 	// Create filter reconciler
 	reconciler := NewFilterReconciler(
@@ -96,6 +113,32 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 		consumerManager,
 	)
 	reconciler.brokerScope = &scope
+	consumerManager.setTokenReadinessRequirements(func() ([]tokenReadinessRequirement, bool) {
+		if !triggerInformer.Informer().HasSynced() {
+			return nil, false
+		}
+		triggers, err := triggerInformer.Lister().Triggers(scope.Namespace).List(labels.Everything())
+		if err != nil {
+			return nil, false
+		}
+		requirements := make([]tokenReadinessRequirement, 0, len(triggers))
+		for _, trigger := range triggers {
+			if trigger.Spec.Broker != scope.Name {
+				continue
+			}
+			subscriber, deadLetterSink, resolved := resolvedTriggerDestinations(trigger)
+			authenticated := resolved && (nonEmptyAudience(subscriber.Audience) ||
+				(deadLetterSink != nil && nonEmptyAudience(deadLetterSink.Audience)))
+			requirements = append(requirements, tokenReadinessRequirement{
+				triggerUID:    string(trigger.UID),
+				generation:    trigger.Generation,
+				resolved:      resolved,
+				authenticated: authenticated,
+			})
+		}
+		return requirements, true
+	})
+	r.Attach(consumerManager, natsConn)
 
 	// Create controller using the filter reconciler which implements
 	// reconciler.Interface via its Reconcile(ctx, key) method.
@@ -103,10 +146,31 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 		WorkQueueName: "NatsJetStreamBrokerFilter",
 		Logger:        logger,
 	})
+	reconciler.enqueue = impl.Enqueue
 
 	// Reconcile same-name replacements even when they reference another Broker,
 	// so the previous subscription is removed.
 	triggerInformer.Informer().AddEventHandler(controller.HandleAll(impl.Enqueue))
+	brokerInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
+		FilterFunc: func(obj interface{}) bool {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			broker, ok := obj.(*eventingv1.Broker)
+			return ok && broker.Namespace == scope.Namespace && broker.Name == scope.Name
+		},
+		Handler: controller.HandleAll(func(interface{}) {
+			triggers, err := triggerInformer.Lister().Triggers(scope.Namespace).List(labels.Everything())
+			if err != nil {
+				return
+			}
+			for _, trigger := range triggers {
+				if trigger.Spec.Broker == scope.Name {
+					impl.Enqueue(trigger)
+				}
+			}
+		}),
+	})
 
 	logger.Info("Filter controller initialized")
 	return impl

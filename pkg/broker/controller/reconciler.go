@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
@@ -83,6 +84,11 @@ const (
 	// FilterReaderClusterRoleName is the namespace-scoped reader role bound to
 	// each per-Broker filter ServiceAccount.
 	FilterReaderClusterRoleName = "natsjetstream-broker-filter-reader"
+)
+
+var (
+	errFilterDeploymentNotOwned = errors.New("filter deployment is not owned by broker")
+	errFilterServiceNotOwned    = errors.New("filter service is not owned by broker")
 )
 
 // Reconciler implements controller.Reconciler for Broker resources.
@@ -191,6 +197,14 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, b *eventingv1.Broker) pk
 	if err != nil {
 		b.Status.MarkFilterFailed("TriggerListFailed", "Failed to list triggers: %v", err)
 		return fmt.Errorf("failed to list triggers: %w", err)
+	}
+	if !hasTriggers {
+		liveTriggers, err := r.listLiveTriggers(ctx, b)
+		if err != nil {
+			b.Status.MarkFilterFailed("TriggerListFailed", "Failed to confirm the live trigger list: %v", err)
+			return fmt.Errorf("failed to confirm live triggers before filter cleanup: %w", err)
+		}
+		hasTriggers = len(liveTriggers) > 0
 	}
 	if hasTriggers {
 		// Grant the filter only the namespaced and exact-secret access it needs.
@@ -380,6 +394,10 @@ type filterDeploymentMetadata struct {
 	Labels      []string `json:"labels,omitempty"`
 	Annotations []string `json:"annotations,omitempty"`
 
+	PodLabels      []string `json:"podLabels,omitempty"`
+	PodAnnotations []string `json:"podAnnotations,omitempty"`
+	Env            []string `json:"env,omitempty"`
+
 	// SpecHash detects fields removed from the configuration, which comparing
 	// Specs cannot see.
 	SpecHash string `json:"specHash,omitempty"`
@@ -393,10 +411,21 @@ func trackFilterMetadata(d *appsv1.Deployment) error {
 	if err != nil {
 		return fmt.Errorf("failed to encode filter deployment spec: %w", err)
 	}
+	var env []string
+	for _, container := range d.Spec.Template.Spec.Containers {
+		if container.Name == resources.FilterContainerName {
+			for _, variable := range container.Env {
+				env = append(env, variable.Name)
+			}
+		}
+	}
 	data, err := json.Marshal(filterDeploymentMetadata{
-		Labels:      slices.Sorted(maps.Keys(d.Labels)),
-		Annotations: slices.Sorted(maps.Keys(d.Annotations)),
-		SpecHash:    fmt.Sprintf("%x", sha256.Sum256(spec)),
+		PodLabels:      slices.Sorted(maps.Keys(d.Spec.Template.Labels)),
+		PodAnnotations: slices.Sorted(maps.Keys(d.Spec.Template.Annotations)),
+		Env:            env,
+		Labels:         slices.Sorted(maps.Keys(d.Labels)),
+		Annotations:    slices.Sorted(maps.Keys(d.Annotations)),
+		SpecHash:       fmt.Sprintf("%x", sha256.Sum256(spec)),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to encode filter deployment metadata keys: %w", err)
@@ -478,19 +507,15 @@ func (r *Reconciler) updateFilterDeployment(ctx context.Context, b *eventingv1.B
 	labels := kmap.Union(kmap.ExcludeKeyList(existing.Labels, tracked.Labels), expected.Labels)
 	annotations := kmap.Union(kmap.ExcludeKeyList(existing.Annotations, tracked.Annotations), expected.Annotations)
 
-	// The API server defaults the fields expected leaves unset, so compare Specs
-	// with DeepDerivative. A field removed from the configuration shows up as a
-	// changed spec hash in the annotations instead.
-	if equality.Semantic.DeepEqual(existing.Labels, labels) &&
-		equality.Semantic.DeepEqual(existing.Annotations, annotations) &&
-		equality.Semantic.DeepDerivative(expected.Spec, existing.Spec) {
-		return nil
+	toUpdate, err := mergeFilterDeployment(existing, expected, tracked)
+	if err != nil {
+		return err
 	}
-
-	toUpdate := existing.DeepCopy()
 	toUpdate.Labels = labels
 	toUpdate.Annotations = annotations
-	toUpdate.Spec = expected.Spec
+	if equality.Semantic.DeepEqual(toUpdate, existing) {
+		return nil
+	}
 	if _, err := r.kubeClientSet.AppsV1().Deployments(b.Namespace).Update(ctx, toUpdate, metav1.UpdateOptions{}); err != nil {
 		return r.failFilterDeployment(ctx, b, "update", err)
 	}
@@ -530,13 +555,14 @@ func (r *Reconciler) reconcileFilterService(ctx context.Context, b *eventingv1.B
 		return nil, fmt.Errorf("failed to get filter service: %w", err)
 	}
 
-	// Update ClusterIP from existing service (immutable field)
-	expected.Spec.ClusterIP = existing.Spec.ClusterIP
-
-	// The API server defaults the fields expected leaves unset.
-	if !equality.Semantic.DeepDerivative(expected.Spec, existing.Spec) {
-		toUpdate := existing.DeepCopy()
-		toUpdate.Spec = expected.Spec
+	if !metav1.IsControlledBy(existing, b) {
+		return nil, fmt.Errorf("%w: %s/%s", errFilterServiceNotOwned, b.Namespace, name)
+	}
+	toUpdate, err := mergeFilterService(existing, expected)
+	if err != nil {
+		return nil, err
+	}
+	if !equality.Semantic.DeepEqual(toUpdate, existing) {
 		svc, err := r.kubeClientSet.CoreV1().Services(b.Namespace).Update(ctx, toUpdate, metav1.UpdateOptions{})
 		if err != nil {
 			logger.Errorw("Failed to update filter service", zap.Error(err))
@@ -563,23 +589,127 @@ func (r *Reconciler) hasTriggers(b *eventingv1.Broker) (bool, error) {
 	return false, nil
 }
 
+func (r *Reconciler) listLiveTriggers(ctx context.Context, b *eventingv1.Broker) ([]*eventingv1.Trigger, error) {
+	if r.eventingClient == nil {
+		return nil, errors.New("eventing client is unavailable")
+	}
+	list, err := r.eventingClient.EventingV1().Triggers(b.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]*eventingv1.Trigger, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].Spec.Broker == b.Name {
+			result = append(result, list.Items[i].DeepCopy())
+		}
+	}
+	return result, nil
+}
+
 // deleteFilter removes the filter deployment and service for a broker with no
 // triggers. Missing resources are treated as already deleted.
 func (r *Reconciler) deleteFilter(ctx context.Context, b *eventingv1.Broker) pkgreconciler.Event {
 	logger := logging.FromContext(ctx)
 	name := resources.FilterName(b.Name)
+	if err := r.preflightFilterDeletion(ctx, b, name); err != nil {
+		return err
+	}
 
-	if err := r.kubeClientSet.AppsV1().Deployments(b.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrs.IsNotFound(err) {
+	if err := r.deleteFilterDeployment(ctx, b, name); err != nil {
 		logger.Errorw("Failed to delete filter deployment", zap.Error(err))
 		b.Status.MarkFilterFailed("FilterDeploymentDeleteFailed", "Failed to delete filter deployment: %v", err)
 		return fmt.Errorf("failed to delete filter deployment: %w", err)
 	}
-	if err := r.kubeClientSet.CoreV1().Services(b.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrs.IsNotFound(err) {
+	if err := r.deleteFilterService(ctx, b, name); err != nil {
 		logger.Errorw("Failed to delete filter service", zap.Error(err))
 		b.Status.MarkFilterFailed("FilterServiceDeleteFailed", "Failed to delete filter service: %v", err)
 		return fmt.Errorf("failed to delete filter service: %w", err)
 	}
 	return nil
+}
+
+func objectDeleteOptions(object metav1.Object, propagation *metav1.DeletionPropagation) metav1.DeleteOptions {
+	uid, rv := object.GetUID(), object.GetResourceVersion()
+	return metav1.DeleteOptions{PropagationPolicy: propagation, Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}
+}
+
+func (r *Reconciler) preflightFilterDeletion(ctx context.Context, b *eventingv1.Broker, name string) error {
+	deployment, err := r.kubeClientSet.AppsV1().Deployments(b.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil && !apierrs.IsNotFound(err) {
+		return err
+	}
+	if err == nil && !metav1.IsControlledBy(deployment, b) {
+		return fmt.Errorf("%w: %s/%s", errFilterDeploymentNotOwned, b.Namespace, name)
+	}
+	service, err := r.kubeClientSet.CoreV1().Services(b.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil && !apierrs.IsNotFound(err) {
+		return err
+	}
+	if err == nil && !metav1.IsControlledBy(service, b) {
+		return fmt.Errorf("%w: %s/%s", errFilterServiceNotOwned, b.Namespace, name)
+	}
+	return nil
+}
+
+func (r *Reconciler) deleteFilterDeployment(ctx context.Context, b *eventingv1.Broker, name string) error {
+	client := r.kubeClientSet.AppsV1().Deployments(b.Namespace)
+	existing, err := client.Get(ctx, name, metav1.GetOptions{})
+	if apierrs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(existing, b) {
+		return fmt.Errorf("%w: %s/%s", errFilterDeploymentNotOwned, b.Namespace, name)
+	}
+	if existing.DeletionTimestamp == nil {
+		foreground := metav1.DeletePropagationForeground
+		if err := client.Delete(ctx, name, objectDeleteOptions(existing, &foreground)); err != nil && !apierrs.IsNotFound(err) {
+			return err
+		}
+	}
+	remaining, err := client.Get(ctx, name, metav1.GetOptions{})
+	if apierrs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if remaining.UID != existing.UID || !metav1.IsControlledBy(remaining, b) {
+		return fmt.Errorf("%w: %s/%s changed during deletion", errFilterDeploymentNotOwned, b.Namespace, name)
+	}
+	return controller.NewRequeueAfter(time.Second)
+}
+
+func (r *Reconciler) deleteFilterService(ctx context.Context, b *eventingv1.Broker, name string) error {
+	client := r.kubeClientSet.CoreV1().Services(b.Namespace)
+	existing, err := client.Get(ctx, name, metav1.GetOptions{})
+	if apierrs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !metav1.IsControlledBy(existing, b) {
+		return fmt.Errorf("%w: %s/%s", errFilterServiceNotOwned, b.Namespace, name)
+	}
+	if existing.DeletionTimestamp == nil {
+		if err := client.Delete(ctx, name, objectDeleteOptions(existing, nil)); err != nil && !apierrs.IsNotFound(err) {
+			return err
+		}
+	}
+	remaining, err := client.Get(ctx, name, metav1.GetOptions{})
+	if apierrs.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if remaining.UID != existing.UID || !metav1.IsControlledBy(remaining, b) {
+		return fmt.Errorf("%w: %s/%s changed during deletion", errFilterServiceNotOwned, b.Namespace, name)
+	}
+	return controller.NewRequeueAfter(time.Second)
 }
 
 // FinalizeKind cleans up resources when the broker is deleted

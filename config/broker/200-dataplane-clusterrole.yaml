@@ -18,62 +18,7 @@ metadata:
   name: natsjetstream-broker-dataplane
   labels:
     nats.eventing.knative.dev/release: devel
-rules:
-  # Watch Triggers for filter subscriptions
-  - apiGroups:
-      - eventing.knative.dev
-    resources:
-      - triggers
-    verbs:
-      - get
-      - list
-      - watch
-  # Watch Brokers
-  - apiGroups:
-      - eventing.knative.dev
-    resources:
-      - brokers
-    verbs:
-      - get
-      - list
-      - watch
-  # Read configmaps for configuration
-  - apiGroups:
-      - ""
-    resources:
-      - configmaps
-    verbs:
-      - get
-      - list
-      - watch
-  # Read secrets for NATS credentials
-  - apiGroups:
-      - ""
-    resources:
-      - secrets
-    verbs:
-      - get
-      - list
-      - watch
-  # Resolve subscriber addresses for dispatch
-  - apiGroups:
-      - ""
-    resources:
-      - services
-    verbs:
-      - get
-      - list
-      - watch
-  # Leader election
-  - apiGroups:
-      - coordination.k8s.io
-    resources:
-      - leases
-    verbs:
-      - get
-      - list
-      - watch
-      - create
-      - update
-      - patch
-      - delete
+# Security tombstone for ClusterRoleBindings created by older releases. Keep
+# the role name so stale bindings cannot regain their former cluster-wide
+# Secret and Lease authority when manifests are re-applied.
+rules: []

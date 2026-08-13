@@ -108,7 +108,8 @@ type Reconciler struct {
 	tracker tracker.Interface
 
 	// NATS URL for data plane components
-	natsURL string
+	natsURL        string
+	natsConfigJSON string
 
 	// Image configuration
 	filterImage          string
@@ -417,6 +418,7 @@ func (r *Reconciler) desiredFilterDeployment(b *eventingv1.Broker, streamName st
 		ServiceAccountName: r.filterServiceAccount,
 		StreamName:         streamName,
 		NatsURL:            r.natsURL,
+		NatsConfigJSON:     r.natsConfigJSON,
 		Template:           filterTemplate,
 	})
 	if err := trackFilterMetadata(d); err != nil {

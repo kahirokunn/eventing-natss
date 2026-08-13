@@ -52,6 +52,7 @@ jobs:
     env:
       KO_DOCKER_REPO: registry.localhost:5000/knative
       SYSTEM_NAMESPACE: knative-eventing
+      KEDA_VERSION: 2.20.2
 
     steps:
     - name: Defaults
@@ -142,6 +143,14 @@ jobs:
       run: |
         kubectl apply -f ./test/experimental/config
 
+    - name: Install KEDA
+      run: |
+        set -x
+        kubectl apply --server-side --filename "https://github.com/kedacore/keda/releases/download/v${KEDA_VERSION}/keda-${KEDA_VERSION}.yaml"
+        kubectl rollout status --namespace keda deployment/keda-operator --timeout=5m
+        kubectl rollout status --namespace keda deployment/keda-metrics-apiserver --timeout=5m
+        kubectl rollout status --namespace keda deployment/keda-admission --timeout=5m
+
     - name: Install NATS Eventing components
       run: |
         set -x
@@ -173,7 +182,7 @@ jobs:
       uses: chainguard-dev/actions/kind-diag@53668650c25af6e8864f1d1ddaa69ed4db4cdf09 # v1.6.42
       with:
         cluster-resources: nodes,namespaces,crds
-        namespace-resources: pods,services,deployments.apps,statefulsets.apps,jobs.batch,events,horizontalpodautoscalers.autoscaling,brokers.eventing.knative.dev,channels.messaging.knative.dev,natsjetstreamchannels.messaging.knative.dev,triggers.eventing.knative.dev
+        namespace-resources: pods,services,deployments.apps,statefulsets.apps,jobs.batch,events,horizontalpodautoscalers.autoscaling,brokers.eventing.knative.dev,channels.messaging.knative.dev,natsjetstreamchannels.messaging.knative.dev,triggers.eventing.knative.dev,scaledobjects.keda.sh
         artifact-name: kind-e2e-${{ matrix.k8s-version }}-${{ matrix.eventing-version }}-${{ strategy.job-index }}
 
     - name: Post failure notice to Slack

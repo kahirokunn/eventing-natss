@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 
 	duckv1 "knative.dev/pkg/apis/duck/v1"
+	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
 
 	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
@@ -372,6 +373,8 @@ func (m *ConsumerManager) SubscribeTrigger(
 		zap.String("trigger_uid", triggerUID),
 	)
 
+	streamName := brokerutils.BrokerStreamName(broker)
+	consumerName := brokerutils.TriggerConsumerName(triggerUID)
 	// Check if we already have a subscription for this trigger.
 	// The handler's configuration can be swapped in place — the NATS pull
 	// subscription is bound to (stream, consumer) which are derived from
@@ -381,8 +384,46 @@ func (m *ConsumerManager) SubscribeTrigger(
 	m.mu.RLock()
 	existing := m.subscriptions[triggerUID]
 	m.mu.RUnlock()
+
 	if existing != nil {
-		existing.handler.Update(trigger, subscriber, brokerIngressURL, deadLetterSink, retryConfig, noRetryConfig)
+		// A slow management request must not prolong an obsolete route.
+		// Apply decreases now and only raise limits after confirmation.
+		retry, noRetry := existing.handler.limitDelivery(retryConfig, noRetryConfig, nil)
+		existing.handler.Update(trigger, subscriber, brokerIngressURL, deadLetterSink, retry, noRetry)
+	}
+
+	info, err := m.js.ConsumerInfo(streamName, consumerName)
+	if err != nil {
+		if errors.Is(err, nats.ErrConsumerNotFound) {
+			err = fmt.Errorf("consumer %s not found in stream %s: trigger controller may not have reconciled yet", consumerName, streamName)
+		} else {
+			err = fmt.Errorf("failed to get consumer info: %w", err)
+		}
+	} else {
+		var timeout time.Duration
+		if noRetryConfig != nil {
+			timeout = noRetryConfig.RequestTimeout
+		}
+		var retries int
+		if retryConfig != nil {
+			retries = retryConfig.RetryMax
+		}
+		// A NAK on the consumer's last attempt would skip the dead letter sink.
+		required := brokerutils.ConsumerAckWait(timeout)
+		if info.Config.AckWait < required || (info.Config.MaxDeliver > 0 && retries >= info.Config.MaxDeliver) {
+			logger.Infow("waiting for JetStream delivery settings",
+				zap.Duration("ack_wait", info.Config.AckWait), zap.Duration("required_ack_wait", required),
+				zap.Int("max_deliver", info.Config.MaxDeliver), zap.Int("retries", retries))
+			err = controller.NewRequeueAfter(time.Second)
+		}
+	}
+	if existing != nil {
+		if info != nil {
+			if err != nil {
+				retryConfig, noRetryConfig = existing.handler.limitDelivery(retryConfig, noRetryConfig, info)
+			}
+			existing.handler.updateDeliveryLimits(retryConfig, noRetryConfig)
+		}
 
 		newBatch := parseTriggerAnnotationInt(trigger.Annotations, TriggerFetchBatchSizeAnnotation, m.fetchBatchSize, logger)
 		newTimeout := parseTriggerAnnotationDuration(trigger.Annotations, TriggerFetchTimeoutAnnotation, m.fetchTimeout, logger)
@@ -392,7 +433,7 @@ func (m *ConsumerManager) SubscribeTrigger(
 			newTimeout == existing.fetchTimeout &&
 			newMaxConc == existing.maxConcurrency {
 			logger.Debugw("trigger subscription updated in place")
-			return nil
+			return err
 		}
 
 		logger.Infow("fetch parameters changed, restarting fetch loop",
@@ -423,7 +464,10 @@ func (m *ConsumerManager) SubscribeTrigger(
 		existing.fetchTimeout = newTimeout
 		existing.maxConcurrency = newMaxConc
 		m.startFetchLoopLocked(existing, logger)
-		return nil
+		return err
+	}
+	if err != nil {
+		return err
 	}
 
 	// Create the trigger handler
@@ -443,20 +487,6 @@ func (m *ConsumerManager) SubscribeTrigger(
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create trigger handler: %w", err)
-	}
-
-	// Derive stream and consumer names
-	streamName := brokerutils.BrokerStreamName(broker)
-	consumerName := brokerutils.TriggerConsumerName(triggerUID)
-
-	// Verify that the consumer exists
-	_, err = m.js.ConsumerInfo(streamName, consumerName)
-	if err != nil {
-		handler.Cleanup()
-		if errors.Is(err, nats.ErrConsumerNotFound) {
-			return fmt.Errorf("consumer %s not found in stream %s: trigger controller may not have reconciled yet", consumerName, streamName)
-		}
-		return fmt.Errorf("failed to get consumer info: %w", err)
 	}
 
 	// Resolve per-trigger fetch parameters.

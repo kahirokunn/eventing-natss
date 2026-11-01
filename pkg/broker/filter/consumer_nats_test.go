@@ -81,7 +81,7 @@ func setupStreamAndConsumer(t *testing.T, js nats.JetStreamContext, namespace, b
 		Durable:       consumerName,
 		AckPolicy:     nats.AckExplicitPolicy,
 		FilterSubject: filterSubject,
-		AckWait:       30 * time.Second,
+		AckWait:       brokerutils.ConsumerAckWait(0),
 	})
 	if err != nil {
 		t.Fatalf("AddConsumer(%q, %q): %v", streamName, consumerName, err)
@@ -1147,11 +1147,6 @@ func TestConsumerShutdownPreservesDurableDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			config := info.Config
-			// Redelivery to the replacement below waits out AckWait.
-			config.AckWait = time.Second
-			if _, err := js.UpdateConsumer(stream, &config); err != nil {
-				t.Fatal(err)
-			}
 			entered, release := make(chan struct{}), make(chan struct{})
 			subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				close(entered)
@@ -1170,6 +1165,8 @@ func TestConsumerShutdownPreservesDurableDelivery(t *testing.T) {
 			if err := cm.SubscribeTrigger(trigger, makeTestBrokerForNats("namespace-a", "broker-a"), duckv1.Addressable{URL: uri}, nil, nil, nil, nil); err != nil {
 				t.Fatal(err)
 			}
+			// Shorten AckWait after subscription so redelivery to the replacement is prompt.
+			updateAckWaitForTest(t, js, stream, consumer, time.Second)
 			publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("namespace-a", "broker-a"), "drain-event")
 			receiveWithin(t, entered, "subscriber was not called")
 			timeout := 300 * time.Millisecond
@@ -1300,7 +1297,7 @@ func TestFetchLoopNaksInterruptedFetch(t *testing.T) {
 	conn, js := natsTesting.JsClient(t, server)
 	defer conn.Close()
 	ctx := logCtx()
-	// setupStreamAndConsumer uses a 30s AckWait, far beyond the waits below.
+	// setupStreamAndConsumer uses a long AckWait, far beyond the waits below.
 	stream, consumer := setupStreamAndConsumer(t, js, "namespace-a", "broker-a", "nak-trigger-uid")
 	filterSubject := brokerutils.BrokerPublishSubjectName("namespace-a", "broker-a") + ".>"
 	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("namespace-a", "broker-a"), "interrupted-event")

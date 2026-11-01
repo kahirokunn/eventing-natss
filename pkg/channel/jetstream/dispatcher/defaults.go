@@ -158,3 +158,12 @@ func buildPullConsumerConfig(consumerName string, template *v1alpha1.ConsumerCon
 
 	return &consumerConfig
 }
+
+// A crash during dead letter delivery must not consume the last opportunity
+// to deliver the event. send enforces the subscriber budget and settles the
+// message when the sink succeeds, rejects it, or exhausts its own retries.
+func allowDeadLetterRecovery(config *nats.ConsumerConfig, sub Subscription) {
+	if sub.DeadLetter != nil {
+		config.MaxDeliver = -1
+	}
+}

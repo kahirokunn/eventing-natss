@@ -35,6 +35,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/types"
 
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
 
 	"github.com/nats-io/nats.go"
@@ -154,8 +155,8 @@ func (c *PullConsumer) Start() error {
 	// all messages are attached with this ctx, upon closing the consumer, we will cancel this ctx
 	// so that all pending messages are cancelled. This should cause any pending requests be
 	// cancelled (which also results in a nack) and the batch to be drained.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(ErrConsumerClosed)
 
 	for {
 		batch, err := c.natsConsumer.FetchBatch(FetchBatchSize, nats.MaxWait(c.sub.PullSubscription.FetchMaxWait))
@@ -235,6 +236,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 	c.subMu.RLock()
 	defer c.subMu.RUnlock()
 
+	ctx = jsutils.WithDeliveryContext(ctx, c.natsConsumerInfo.Config.AckWait)
 	ctx, finish := context.WithTimeout(ctx, c.natsConsumerInfo.Config.AckWait)
 	defer finish()
 
@@ -312,8 +314,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 			zap.Error(err),
 			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
 
-		// let knative decide what to do with the message, if it wraps an Ack/Nack then that is what will happen,
-		// otherwise we will Terminate the message
+		// send handles settlement; an interrupted dead letter delivery stays pending.
 		return err
 	}
 

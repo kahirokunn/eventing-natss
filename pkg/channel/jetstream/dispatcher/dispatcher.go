@@ -35,6 +35,7 @@ import (
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	commonce "knative.dev/eventing-natss/pkg/common/cloudevents"
 	commonerr "knative.dev/eventing-natss/pkg/common/error"
 	"knative.dev/eventing-natss/pkg/tracing"
@@ -233,6 +234,7 @@ func (d *Dispatcher) updateSubscription(ctx context.Context, config ChannelConfi
 			consumerConfig = buildPullConsumerConfig(consumerName, config.ConsumerConfigTemplate, sub.RetryConfig)
 		}
 
+		allowDeadLetterRecovery(consumerConfig, sub)
 		_, err = d.js.UpdateConsumer(config.StreamName, consumerConfig)
 		if err != nil {
 			logger.Errorw("failed to update queue subscription for consumer", zap.Error(err))
@@ -273,9 +275,11 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			ctx:              ctx,
 			natsConsumerInfo: info,
 		}
+		pushConsumer.ctx, pushConsumer.cancelDeadLetter = jsutils.WithDeadLetterCancel(ctx)
 		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
 			nats.Bind(info.Stream, info.Name), nats.ManualAck())
 		if err != nil {
+			pushConsumer.cancelDeadLetter(err)
 			logger.Errorw("failed to create queue subscription for consumer")
 			return SubscriberStatusTypeError, err
 		}
@@ -357,7 +361,23 @@ func (d *Dispatcher) getOrEnsureConsumer(ctx context.Context, config ChannelConf
 		deliverSubject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
 		consumerConfig := buildConsumerConfig(ctx, &config, consumerName, deliverSubject, sub.RetryConfig)
 
-		// AddConsumer is idempotent so this will either create the consumer, update to match expected config, or no-op
+		allowDeadLetterRecovery(consumerConfig, sub)
+
+		// AddConsumer only compares an existing durable. In particular it can
+		// silently retain a finite MaxDeliver when configuring recovery.
+		existing, err := d.js.ConsumerInfo(config.StreamName, consumerName)
+		if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+			return nil, err
+		}
+		if existing != nil {
+			if isPushConsumer(existing) {
+				consumerConfig = buildPushConsumerConfig(consumerName, existing.Config.DeliverSubject, config.ConsumerConfigTemplate, sub.RetryConfig)
+			} else {
+				consumerConfig = buildPullConsumerConfig(consumerName, config.ConsumerConfigTemplate, sub.RetryConfig)
+			}
+			allowDeadLetterRecovery(consumerConfig, sub)
+			return d.js.UpdateConsumer(config.StreamName, consumerConfig)
+		}
 		info, err := d.js.AddConsumer(config.StreamName, consumerConfig)
 		if err != nil {
 			logger.Errorw("failed to add consumer")

@@ -172,7 +172,13 @@ func (c *PullConsumer) run() {
 		sub := c.sub
 		c.subMu.RUnlock()
 		batch, err := c.natsConsumer.FetchBatch(sub.PullSubscription.FetchBatchSize, nats.MaxWait(sub.PullSubscription.FetchMaxWait))
-		if err != nil {
+		if err == nil {
+			if err := c.consumeMessages(ctx, batch, &wg); err != nil {
+				return
+			}
+			err = batch.Error()
+		}
+		if err != nil && !errors.Is(err, nats.ErrTimeout) {
 			c.logger.Errorw("Failed to fetch messages", zap.Error(err), zap.String("consumer", sub.Name))
 			select {
 			case <-c.closing:
@@ -180,9 +186,6 @@ func (c *PullConsumer) run() {
 			case <-time.After(FetchMaxWaitDefault):
 				continue
 			}
-		}
-		if err := c.consumeMessages(ctx, batch, &wg); err != nil {
-			return
 		}
 	}
 }
@@ -352,6 +355,11 @@ func (c *PullConsumer) checkStart() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
+	select {
+	case <-c.closing:
+		return ErrConsumerClosed
+	default:
+	}
 	if !c.natsConsumer.IsValid() {
 		return ErrConsumerClosed
 	}

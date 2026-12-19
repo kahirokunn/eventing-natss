@@ -1,5 +1,5 @@
 /*
-Copyright 2021 The Knative Authors
+Copyright 2026 The Knative Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -65,6 +65,8 @@ func TestReconcilePullConsumersDoesNotWaitForClose(t *testing.T) {
 	reconcile()
 	require.Empty(t, d.consumers)
 	require.False(t, c.natsConsumer.IsValid())
+	require.ErrorIs(t, c.Start(), ErrConsumerClosed)
+	require.ErrorIs(t, c.Close(), ErrConsumerClosed)
 	_, err = js.ConsumerInfo("ORDERS", utils.ConsumerName("worker-a"))
 	require.ErrorIs(t, err, nats.ErrConsumerNotFound)
 }

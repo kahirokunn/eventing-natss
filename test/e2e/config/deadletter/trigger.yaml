@@ -24,6 +24,7 @@ spec:
     backoffPolicy: linear
     backoffDelay: PT1S
     deadLetterSink:
+      audience: https://eventing-natss-e2e.example
       ref:
         apiVersion: v1
         kind: Service

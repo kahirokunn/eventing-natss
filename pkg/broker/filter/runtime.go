@@ -44,6 +44,10 @@ type consumerShutdowner interface {
 	Shutdown(context.Context) error
 }
 
+type consumerReadiness interface {
+	Ready() bool
+}
+
 type natsConnection interface {
 	Status() nats.Status
 	StatusChanged(statuses ...nats.Status) chan nats.Status
@@ -115,6 +119,10 @@ func (r *Runtime) ReadinessHandler() http.HandlerFunc {
 		}
 		if status := conn.Status(); status != nats.CONNECTED {
 			http.Error(w, fmt.Sprintf("NATS connection is %s", status), http.StatusServiceUnavailable)
+			return
+		}
+		if ready, ok := r.consumer.(consumerReadiness); ok && !ready.Ready() {
+			http.Error(w, "filter destination credentials are unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)

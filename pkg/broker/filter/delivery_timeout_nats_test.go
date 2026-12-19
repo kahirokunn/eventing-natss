@@ -142,6 +142,32 @@ func TestDeliveryTimeout_RetryAndDeadLetter(t *testing.T) {
 	}
 }
 
+func TestForwardBinaryReplyWithoutData(t *testing.T) {
+	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Ce-Specversion", "1.0")
+		w.Header().Set("Ce-Id", "reply")
+		w.Header().Set("Ce-Type", "test.reply")
+		w.Header().Set("Ce-Source", "test/subscriber")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(subscriber.Close)
+	replies := make(chan http.Header, 2)
+	ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		replies <- r.Header.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(ingress.Close)
+	_, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, ingress.URL, "",
+		&kncloudevents.RetryConfig{}, time.Second, brokerutils.ConsumerAckWait(time.Second))
+	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "original")
+	waitTimeoutMessageSettled(t, js, stream, consumer)
+	require.Len(t, replies, 1)
+	reply := <-replies
+	require.Equal(t, "reply", reply.Get("Ce-Id"))
+	require.Equal(t, "test.reply", reply.Get("Ce-Type"))
+	require.Equal(t, "test/subscriber", reply.Get("Ce-Source"))
+}
+
 func TestDeliveryTimeout_ExtendsAckWaitForReply(t *testing.T) {
 	attempts := make(chan struct{}, 10)
 	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

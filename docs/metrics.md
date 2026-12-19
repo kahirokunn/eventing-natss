@@ -120,9 +120,14 @@ Use `kn.eventing.broker.filter.dispatch.attempts` (unit `{attempt}`) to track
 delivery failures by Trigger. Prometheus exposes the counter as
 `kn_eventing_broker_filter_dispatch_attempts_total`.
 
-Each subscriber attempt counts separately, including JetStream redeliveries.
+Each subscriber HTTP request counts separately, including retries within a
+single JetStream delivery and requests made after redelivery.
 The filter skips subscriber requests canceled during shutdown. A dead letter
 delivery counts once, using the final outcome after any internal retries.
+
+On the `broker.filter.dispatch` span, `delivery.attempt` counts JetStream
+deliveries and `subscriber.attempt` counts HTTP requests within this delivery.
+A `subscriber.retry` event records the failed attempt, status code, and backoff.
 
 | Label | Value |
 |-------|-------|

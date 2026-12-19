@@ -22,7 +22,9 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/test"
 	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -38,6 +40,8 @@ import (
 	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
 
 	"knative.dev/eventing-natss/pkg/broker/constants"
+	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
+	natsTesting "knative.dev/eventing-natss/pkg/channel/jetstream/dispatcher/testing"
 )
 
 const (
@@ -444,7 +448,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 		broker         *eventingv1.Broker
 		consumerName   string
 		wantAckWait    time.Duration
-		wantMaxDeliver int
 		wantAckPolicy  nats.AckPolicy
 		wantFilterSubj string
 	}{
@@ -454,7 +457,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			broker:         newReadyBroker(testNamespace, testBrokerName),
 			consumerName:   "test-consumer",
 			wantAckWait:    40 * time.Second, // 30s default timeout + 10s margin
-			wantMaxDeliver: 3,
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -471,7 +473,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			broker:         newReadyBroker(testNamespace, testBrokerName),
 			consumerName:   "test-consumer",
 			wantAckWait:    40 * time.Second,
-			wantMaxDeliver: 6, // retry + 1
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -488,7 +489,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			broker:         newReadyBroker(testNamespace, testBrokerName),
 			consumerName:   "test-consumer",
 			wantAckWait:    70 * time.Second, // timeout + 10s margin
-			wantMaxDeliver: 3,
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -505,7 +505,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			broker:         newReadyBroker(testNamespace, testBrokerName),
 			consumerName:   "test-consumer",
 			wantAckWait:    40 * time.Second, // default timeout + margin
-			wantMaxDeliver: 3,
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -522,7 +521,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			broker:         newReadyBroker(testNamespace, testBrokerName),
 			consumerName:   "test-consumer",
 			wantAckWait:    40 * time.Second,
-			wantMaxDeliver: 3,
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -537,7 +535,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			}(),
 			consumerName:   "test-consumer",
 			wantAckWait:    70 * time.Second,
-			wantMaxDeliver: 6,
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -557,7 +554,6 @@ func TestBuildConsumerConfig(t *testing.T) {
 			}(),
 			consumerName:   "test-consumer",
 			wantAckWait:    40 * time.Second, // trigger spec wins wholesale; its unset timeout is NOT inherited
-			wantMaxDeliver: 2,                // trigger retry + 1
 			wantAckPolicy:  nats.AckExplicitPolicy,
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
@@ -571,8 +567,8 @@ func TestBuildConsumerConfig(t *testing.T) {
 			if config.AckWait != tc.wantAckWait {
 				t.Errorf("AckWait = %v, want %v", config.AckWait, tc.wantAckWait)
 			}
-			if config.MaxDeliver != tc.wantMaxDeliver {
-				t.Errorf("MaxDeliver = %d, want %d", config.MaxDeliver, tc.wantMaxDeliver)
+			if config.MaxDeliver != -1 {
+				t.Errorf("MaxDeliver = %d, want unlimited (-1)", config.MaxDeliver)
 			}
 			if config.AckPolicy != tc.wantAckPolicy {
 				t.Errorf("AckPolicy = %v, want %v", config.AckPolicy, tc.wantAckPolicy)
@@ -608,7 +604,7 @@ func TestReconcileConsumer_CreateNew(t *testing.T) {
 
 	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
 
-	err := r.reconcileConsumer(ctx, trigger, broker)
+	err := r.reconcileConsumer(ctx, trigger, broker, true)
 
 	if err != nil {
 		t.Errorf("reconcileConsumer() returned error = %v, want nil", err)
@@ -635,7 +631,7 @@ func TestReconcileConsumer_CreateFailed(t *testing.T) {
 
 	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
 
-	err := r.reconcileConsumer(ctx, trigger, broker)
+	err := r.reconcileConsumer(ctx, trigger, broker, true)
 
 	if err == nil {
 		t.Error("reconcileConsumer() returned nil, want error when create fails")
@@ -659,7 +655,7 @@ func TestReconcileConsumer_UpdateExisting(t *testing.T) {
 
 	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
 
-	err := r.reconcileConsumer(ctx, trigger, broker)
+	err := r.reconcileConsumer(ctx, trigger, broker, true)
 
 	if err != nil {
 		t.Errorf("reconcileConsumer() returned error = %v, want nil", err)
@@ -690,6 +686,13 @@ func TestReconcileKind_ConsumerUpdateFailureAndRecovery(t *testing.T) {
 
 	updateErr := errors.New("consumer update rejected")
 	js.setUpdateConsumerError(updateErr)
+	// Only changing the HTTP retry count must not rewrite the consumer.
+	retries := int32(2)
+	trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{Retry: &retries}
+	require.NoError(t, r.ReconcileKind(ctx, trigger))
+
+	timeout := "PT1M"
+	trigger.Spec.Delivery.Timeout = &timeout
 	if err := r.ReconcileKind(ctx, trigger); !errors.Is(err, updateErr) {
 		t.Fatalf("ReconcileKind() error = %v, want wrapped update error", err)
 	}
@@ -724,7 +727,7 @@ func TestReconcileConsumer_ConsumerInfoError(t *testing.T) {
 
 	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
 
-	err := r.reconcileConsumer(ctx, trigger, broker)
+	err := r.reconcileConsumer(ctx, trigger, broker, true)
 
 	if err == nil {
 		t.Error("reconcileConsumer() returned nil, want error when consumer info fails")
@@ -747,4 +750,76 @@ func TestEventReasons(t *testing.T) {
 			t.Errorf("Constant = %q, want %q", tc.constant, tc.want)
 		}
 	}
+}
+
+func TestReconcileConsumerRemovesFiniteLimitWithPendingDelivery(t *testing.T) {
+	opts := natsserver.DefaultTestOptions
+	opts.Port = -1
+	opts.JetStream = true
+	opts.StoreDir = t.TempDir()
+	server := natsserver.RunServer(&opts)
+	t.Cleanup(server.Shutdown)
+	conn, js := natsTesting.JsClient(t, server)
+	t.Cleanup(conn.Close)
+
+	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
+	zero := int32(0)
+	trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{Retry: &zero}
+	broker := newReadyBroker(testNamespace, testBrokerName)
+	stream := brokerutils.BrokerStreamName(broker)
+	subject := brokerutils.BrokerPublishSubjectName(testNamespace, testBrokerName)
+	_, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject + ".>"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	r := newReconcilerForTest(newFakeBrokerLister(), js)
+	cfg := r.buildConsumerConfig(trigger, broker, brokerutils.TriggerConsumerName(string(trigger.UID)))
+	cfg.MaxDeliver = 1
+	before, err := js.AddConsumer(stream, cfg)
+	require.NoError(t, err)
+	sub, err := js.PullSubscribe(cfg.FilterSubject, cfg.Durable, nats.Bind(stream, cfg.Durable))
+	require.NoError(t, err)
+	_, err = js.Publish(subject+".event", []byte("pending"))
+	require.NoError(t, err)
+	first, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+	require.NoError(t, err)
+
+	require.NoError(t, r.reconcileConsumer(testContextWithRecorder(t), trigger, broker, true))
+	after, err := js.ConsumerInfo(stream, cfg.Durable)
+	require.NoError(t, err)
+	require.Equal(t, before.Created, after.Created)
+	require.Equal(t, -1, after.Config.MaxDeliver)
+	require.Equal(t, 1, after.NumAckPending)
+	require.NoError(t, first[0].Nak())
+	next, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, first[0].Data, next[0].Data)
+	require.NoError(t, next[0].AckSync())
+}
+
+func TestReconcileKind_UnresolvedSinkStillUpgradesExistingConsumer(t *testing.T) {
+	ctx := testContextWithRecorder(t)
+	js := newMockJetStreamContext()
+	broker := newReadyBroker(testNamespace, testBrokerName)
+	broker.Status.Conditions = []apis.Condition{{Type: apis.ConditionReady, Status: corev1.ConditionTrue}}
+	broker.Spec.Delivery = &eventingduckv1.DeliverySpec{DeadLetterSink: &duckv1.Destination{}}
+	brokers := newFakeBrokerLister()
+	brokers.addBroker(broker)
+	r := newReconcilerForTest(brokers, js)
+	r.uriResolver = &resolver.URIResolver{}
+	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
+	stream := brokerutils.BrokerStreamName(broker)
+	consumer := brokerutils.TriggerConsumerName(string(trigger.UID))
+
+	require.ErrorContains(t, r.ReconcileKind(ctx, trigger), "dead letter sink is not resolved")
+	_, err := js.ConsumerInfo(stream, consumer)
+	require.ErrorIs(t, err, nats.ErrConsumerNotFound)
+
+	cfg := r.buildConsumerConfig(trigger, broker, consumer)
+	cfg.MaxDeliver = 3
+	_, err = js.AddConsumer(stream, cfg)
+	require.NoError(t, err)
+	require.ErrorContains(t, r.ReconcileKind(ctx, trigger), "dead letter sink is not resolved")
+	require.False(t, trigger.Status.IsReady())
+	info, err := js.ConsumerInfo(stream, consumer)
+	require.NoError(t, err)
+	require.Equal(t, -1, info.Config.MaxDeliver)
 }

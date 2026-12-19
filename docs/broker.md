@@ -7,7 +7,7 @@ This document describes the NATS JetStream Broker implementation for Knative Eve
 The NATS JetStream Broker is a Knative Eventing Broker implementation backed by NATS JetStream. It provides:
 
 - **Durable message storage** - Events are persisted in JetStream streams
-- **At-least-once delivery** - Events are redelivered until acknowledged
+- **At-least-once delivery** - JetStream can redeliver [interrupted events](#retry-behavior) while the stream retains them
 - **Trigger filtering** - Filter events using CloudEvents attributes
 - **Dead letter sink support** - Failed events can be sent to a dead letter sink
 - **Configurable retry policies** - Configure backoff and retry behavior
@@ -189,9 +189,8 @@ delays calculated by the Broker filter are `1s`, `2s`, `4s`, `4s`, `4s`, and
 | `retryAfterMax` | A delay requested by a subscriber's `Retry-After` response header | HTTP 429 and 503 responses | `PT6S` reduces `Retry-After: 10` to 6 seconds      |
 
 For a 429 or 503 response, the Broker uses the larger of the normal backoff and
-the capped `Retry-After` value. These fields limit the delay requested from
-JetStream; scheduling and processing load can cause the next delivery to occur
-later.
+the capped `Retry-After` value. The filter waits this long before the next
+HTTP request. Scheduling and processing load can add to the delay.
 
 Cluster operators must enable both experimental fields in the Knative Eventing
 `config-features` ConfigMap before Trigger or Broker owners use this example:
@@ -419,15 +418,15 @@ spec:
 
 ### Backpressure and Concurrency Model
 
-The filter dispatches messages concurrently using a per-trigger counting semaphore controlled by `max-concurrency`. The semaphore is acquired **before** fetching each message's dispatch goroutine, so when all slots are occupied the fetch loop stalls and new messages remain in the JetStream stream with their AckWait clocks not yet running. This prevents unbounded goroutine growth and avoids the AckWait expiry / duplicate-delivery problem that arises when messages are fetched faster than they can be processed.
+The filter fetches only as many events as the Trigger has free `max-concurrency` slots. Each event holds a slot through HTTP retries, backoff, and dead letter delivery. When all slots are busy, new events wait in JetStream without starting their `AckWait` timers. If you lower `max-concurrency`, the filter waits for active deliveries to fall below the new limit before fetching more events.
 
-Each request to a subscriber or dead letter sink uses `spec.delivery.timeout`, or 30 seconds when unset. A timeout counts as a retriable failure. The consumer's `AckWait` is the request timeout plus 10 seconds. For example, a 30-second timeout gives the consumer a 40-second `AckWait`. Requests in flight keep their original timeout.
+Each request to a subscriber or dead letter sink uses `spec.delivery.timeout`, or 30 seconds when unset. The consumer's `AckWait` is the request timeout plus 10 seconds. For example, a 30-second timeout gives the consumer a 40-second `AckWait`.
 
-The filter waits for JetStream to support the requested timeout and retry count before it starts a subscription or increases either limit. After a restart, messages stay in JetStream until the consumer settings are compatible. For an existing subscription, the filter applies routing changes and lower limits on reconciliation, even if a higher limit is still pending. For example, if the timeout increases from 1 to 20 seconds and retries drop from 2 to 0, a failed request goes directly to the configured dead letter sink even while the filter waits for `AckWait` to reach 30 seconds.
+Before subscribing, the filter waits for an unlimited consumer (`MaxDeliver: -1`) with a sufficient `AckWait`. On an existing subscription, a longer timeout takes effect once JetStream confirms a sufficient `AckWait`. Changes to the retry count alone require no consumer update.
 
-The filter sends `InProgress` every 5 seconds while processing a message and immediately before forwarding a reply or sending to a dead letter sink. This resets the redelivery timer during retries and backoff, even if the consumer's `AckWait` is shortened. Progress stops before ACK, NAK or TERM so it cannot override a retry delay. When a subscription is canceled, the filter gives dead letter delivery up to one more `AckWait` window to finish. During Pod shutdown the remaining shutdown deadline also limits this window. If delivery is interrupted, the message remains unacknowledged.
+The filter sends `InProgress` every 5 seconds while processing an event and immediately before forwarding a reply or sending to a dead letter sink. This resets the redelivery timer during retries and backoff, even if `AckWait` is shortened. Progress stops before ACK, NAK, or TERM.
 
-Slow triggers affect only their own semaphore — they cannot starve or delay other triggers sharing the same filter pod.
+If shutdown or unsubscription interrupts subscriber backoff, the filter returns the event to JetStream with the remaining delay. If the NATS connection breaks during backoff, the filter leaves the event pending because another filter may already have received it. A canceled subscriber request also leaves the event pending. Dead letter delivery gets up to one more `AckWait` window to finish, subject to the Pod shutdown deadline.
 
 ### Tuning Guidelines
 
@@ -438,7 +437,7 @@ Slow triggers affect only their own semaphore — they cannot starve or delay ot
 | Slow Subscriber    | 5–10       | 200ms         | 2–5             | Rate-limited or expensive downstream |
 | Balanced (default) | 10         | 200ms         | 20              | General purpose                      |
 
-The fetch loop caps each pull request to the number of free semaphore slots, so a batch is never larger than the available dispatch capacity. This means `max-concurrency` and `fetch-batch-size` can be tuned independently — there is no requirement for one to be larger than the other.
+The fetch loop caps each pull request to the number of free dispatch slots, so a batch is never larger than the available dispatch capacity. This means `max-concurrency` and `fetch-batch-size` can be tuned independently — there is no requirement for one to be larger than the other.
 
 ## Architecture
 
@@ -472,17 +471,19 @@ The fetch loop caps each pull request to the number of free semaphore slots, so 
 
 ## Retry Behavior
 
-A subscriber request that exceeds `spec.delivery.timeout` follows the same retry count and backoff as a retriable HTTP error. Its final failed attempt is sent to the dead letter sink if configured, then acknowledged. When `retry` is unset, a timed-out request is not retried, matching other retriable failures.
+For each JetStream delivery, the filter evaluates the Trigger once and sends up to `1 + retry` HTTP requests to the subscriber. With `retry: 2`, three consecutive 503 responses exhaust the attempts for that delivery. With `retry` unset or zero, the subscriber gets one request.
 
-When a subscriber returns an error or times out:
+The filter keeps the subscriber, timeout, retry policy, and dead letter sink it selected when it evaluated the event. For example, reducing `retry` from 2 to 0 during the first request still allows two retries for that event. The next event, including a redelivery after a restart, uses the settings then in effect.
 
-1. **5xx errors, 404, 408, 409, 429**: Message is redelivered with backoff, as the [Knative Eventing data plane specification](https://github.com/knative/specs/blob/main/specs/eventing/data-plane.md#event-acknowledgement-and-delivery-retry) defines
-2. **Other non-2xx responses, such as 400, 403, and 413**: Message is terminated without retrying; if a dead letter sink is configured, the event is sent there first
-3. **Network errors**: Message is redelivered with backoff
+| Subscriber result | Filter behavior |
+| --- | --- |
+| Successful response | Forward any CloudEvent reply to the Broker and acknowledge the event. |
+| Timeout, network error, HTTP 5xx, 404, 408, 409, or 429 | Retry the HTTP request with [backoff](#delivery-retry-limits). After the last failure, send to the configured dead letter sink and acknowledge the event. |
+| Other non-retriable response, such as 400, 403, or 413 | Skip retries, send to the configured dead letter sink, and terminate the event. |
 
-When the subscriber exhausts its retries, the filter sends the event to the configured dead letter sink before acknowledging it.
+The [Knative Eventing data plane specification](https://github.com/knative/specs/blob/main/specs/eventing/data-plane.md#event-acknowledgement-and-delivery-retry) defines which responses are retriable. The dead letter sink gets its own attempts under the same delivery policy. With `retry: 2`, a subscriber that returns 400 receives one request. If the sink keeps returning 503, it receives three requests. A permanent sink failure or exhausted sink retries still end processing. Without a sink, the filter acknowledges or terminates the failed event immediately after the last subscriber attempt.
 
-The dead letter sink gets its own retries using the same `retry`, `backoffPolicy`, and `backoffDelay` as the subscriber. For example, with `retry: 2`, a subscriber that returns 400 receives one request. If the sink keeps returning 503, it receives three requests. With `retry` unset or zero, the sink receives one request. A non-retriable response from the sink ends delivery immediately.
+If the filter crashes before ACK or TERM, JetStream can redeliver the event after `AckWait` expires. Each redelivery starts a fresh set of HTTP attempts. JetStream can keep redelivering after repeated crashes as long as the stream retains the event. If every delivery is interrupted before the last attempt, the event may never reach the dead letter sink. A crash after an HTTP request succeeds can cause duplicate requests. Subscribers and dead letter sinks should use the CloudEvent `source` and `id` together to deduplicate side effects.
 
 ## Troubleshooting
 

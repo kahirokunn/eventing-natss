@@ -74,7 +74,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, trigger *eventingv1.Trig
 	logger := logging.FromContext(ctx)
 	logger.Infow("Reconciling trigger", zap.String("trigger", trigger.Name), zap.String("namespace", trigger.Namespace))
 
-	// Step 1: Get the broker and check it's ready
+	// Get the broker and check it's ready
 	broker, err := r.brokerLister.Brokers(trigger.Namespace).Get(trigger.Spec.Broker)
 	if err != nil {
 		if apierrs.IsNotFound(err) {
@@ -100,7 +100,38 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, trigger *eventingv1.Trig
 	// Broker is ready
 	trigger.Status.PropagateBrokerCondition(broker.Status.GetTopLevelCondition())
 
-	// Step 2: Resolve the subscriber URI
+	// A running subscriber can still use an existing durable while a
+	// destination is unresolved. Upgrade that durable so a replacement
+	// filter can bind to it. Only create new consumers for resolved routes.
+	routeErr := r.resolveDestinations(ctx, trigger, broker)
+	if routeErr != nil && trigger.Status.SubscriberURI == nil {
+		return routeErr
+	}
+	if err := r.reconcileConsumer(ctx, trigger, broker, routeErr == nil); err != nil {
+		trigger.Status.MarkNotSubscribed("ConsumerFailed", "Failed to reconcile JetStream consumer: %v", err)
+		return errors.Join(routeErr, err)
+	}
+	if routeErr != nil {
+		return routeErr
+	}
+
+	// Mark subscription as ready
+	trigger.Status.PropagateSubscriptionCondition(&apis.Condition{
+		Type:   apis.ConditionReady,
+		Status: corev1.ConditionTrue,
+	})
+
+	// Mark dependency as succeeded (we don't have external dependencies)
+	trigger.Status.MarkDependencySucceeded()
+
+	// Mark OIDC identity as not needed (OIDC authentication is not enabled)
+	trigger.Status.MarkOIDCIdentityCreatedSucceededWithReason("OIDCIdentitySkipped", "OIDC authentication is not enabled")
+
+	logger.Infow("Trigger reconciliation completed successfully", zap.String("trigger", trigger.Name))
+	return nil
+}
+
+func (r *Reconciler) resolveDestinations(ctx context.Context, trigger *eventingv1.Trigger, broker *eventingv1.Broker) error {
 	subscriberURI, err := r.resolveSubscriberURI(ctx, trigger)
 	if err != nil {
 		trigger.Status.MarkSubscriberResolvedFailed("SubscriberResolveFailed", "Failed to resolve subscriber: %v", err)
@@ -109,7 +140,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, trigger *eventingv1.Trig
 	trigger.Status.SubscriberURI = subscriberURI
 	trigger.Status.MarkSubscriberResolvedSucceeded()
 
-	// Step 3: Resolve the dead letter sink following whole-spec precedence. If
+	// Resolve the dead letter sink following whole-spec precedence. If
 	// the trigger sets any delivery, its spec is used in its entirety (so the
 	// broker's sink is NOT inherited); otherwise the trigger inherits the
 	// broker's already-resolved sink. The full DeliveryStatus (URI + CA certs +
@@ -141,26 +172,6 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, trigger *eventingv1.Trig
 	default:
 		trigger.Status.MarkDeadLetterSinkNotConfigured()
 	}
-
-	// Step 4: Reconcile the JetStream consumer
-	if err := r.reconcileConsumer(ctx, trigger, broker); err != nil {
-		trigger.Status.MarkNotSubscribed("ConsumerFailed", "Failed to reconcile JetStream consumer: %v", err)
-		return err
-	}
-
-	// Mark subscription as ready
-	trigger.Status.PropagateSubscriptionCondition(&apis.Condition{
-		Type:   apis.ConditionReady,
-		Status: corev1.ConditionTrue,
-	})
-
-	// Mark dependency as succeeded (we don't have external dependencies)
-	trigger.Status.MarkDependencySucceeded()
-
-	// Mark OIDC identity as not needed (OIDC authentication is not enabled)
-	trigger.Status.MarkOIDCIdentityCreatedSucceededWithReason("OIDCIdentitySkipped", "OIDC authentication is not enabled")
-
-	logger.Infow("Trigger reconciliation completed successfully", zap.String("trigger", trigger.Name))
 	return nil
 }
 
@@ -247,7 +258,7 @@ func (r *Reconciler) resolveDeadLetterSink(ctx context.Context, trigger *eventin
 }
 
 // reconcileConsumer creates or updates the JetStream consumer for the trigger
-func (r *Reconciler) reconcileConsumer(ctx context.Context, trigger *eventingv1.Trigger, broker *eventingv1.Broker) error {
+func (r *Reconciler) reconcileConsumer(ctx context.Context, trigger *eventingv1.Trigger, broker *eventingv1.Broker, destinationsResolved bool) error {
 	logger := logging.FromContext(ctx)
 
 	streamName := brokerutils.BrokerStreamName(broker)
@@ -257,12 +268,16 @@ func (r *Reconciler) reconcileConsumer(ctx context.Context, trigger *eventingv1.
 	consumerConfig := r.buildConsumerConfig(trigger, broker, consumerName)
 
 	// Check if consumer exists
-	_, err := r.js.ConsumerInfo(streamName, consumerName)
+	current, err := r.js.ConsumerInfo(streamName, consumerName)
 	if err != nil {
 		if !errors.Is(err, nats.ErrConsumerNotFound) {
 			logger.Errorw("Failed to get consumer info", zap.Error(err), zap.String("consumer", consumerName))
 			controller.GetEventRecorder(ctx).Event(trigger, corev1.EventTypeWarning, ReasonConsumerFailed, err.Error())
 			return fmt.Errorf("failed to get consumer info: %w", err)
+		}
+
+		if !destinationsResolved {
+			return nil
 		}
 
 		// Consumer doesn't exist, create it
@@ -275,6 +290,17 @@ func (r *Reconciler) reconcileConsumer(ctx context.Context, trigger *eventingv1.
 
 		logger.Infow("JetStream consumer created", zap.String("consumer", consumerName))
 		controller.GetEventRecorder(ctx).Event(trigger, corev1.EventTypeNormal, ReasonConsumerCreated, "JetStream consumer created")
+		return nil
+	}
+
+	// Compare the settings we own, ignoring defaults added by JetStream.
+	// A change to HTTP retries alone does not change the durable.
+	cfg := current.Config
+	if cfg.Durable == consumerConfig.Durable && cfg.DeliverSubject == "" &&
+		!cfg.HeadersOnly && len(cfg.BackOff) == 0 && cfg.RateLimit == 0 &&
+		cfg.FilterSubject == consumerConfig.FilterSubject && cfg.AckPolicy == consumerConfig.AckPolicy &&
+		cfg.AckWait == consumerConfig.AckWait && cfg.MaxDeliver == consumerConfig.MaxDeliver &&
+		cfg.DeliverPolicy == consumerConfig.DeliverPolicy && cfg.ReplayPolicy == consumerConfig.ReplayPolicy {
 		return nil
 	}
 
@@ -297,18 +323,9 @@ func (r *Reconciler) buildConsumerConfig(trigger *eventingv1.Trigger, broker *ev
 	// The filter subject matches all events published to the broker
 	filterSubject := brokerutils.BrokerPublishSubjectName(broker.Namespace, broker.Name) + ".>"
 
-	// Default delivery configuration
-	maxDeliver := 3
-
-	// A configured trigger delivery spec takes precedence over the broker's.
+	// The filter retries HTTP requests and renews AckWait while it works.
+	// JetStream recovers an interrupted delivery until the filter settles it.
 	delivery := brokerutils.EffectiveDelivery(trigger, broker)
-	if delivery != nil && delivery.Retry != nil {
-		maxDeliver = int(*delivery.Retry) + 1
-	}
-
-	// The delivery timeout bounds each request to the subscriber. AckWait is
-	// longer, so JetStream redelivers only a message that the filter did not
-	// settle, for example because the filter stopped.
 	ackWait := brokerutils.ConsumerAckWait(brokerutils.DeliveryTimeout(delivery))
 
 	// Pull consumer configuration (no DeliverSubject or DeliverGroup)
@@ -318,7 +335,7 @@ func (r *Reconciler) buildConsumerConfig(trigger *eventingv1.Trigger, broker *ev
 		FilterSubject: filterSubject,
 		AckPolicy:     nats.AckExplicitPolicy,
 		AckWait:       ackWait,
-		MaxDeliver:    maxDeliver,
+		MaxDeliver:    -1,
 		DeliverPolicy: nats.DeliverNewPolicy,
 		ReplayPolicy:  nats.ReplayInstantPolicy,
 	}

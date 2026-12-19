@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -173,13 +174,9 @@ type TriggerSubscription struct {
 	fetchBatchSize int
 	fetchTimeout   time.Duration
 	maxConcurrency int
-	// sem is a per-trigger counting semaphore. A slot is acquired before
-	// spawning each dispatch goroutine and released when it exits, bounding
-	// the number of concurrent in-flight HTTP calls for this trigger and
-	// providing backpressure to its fetch loop. Replaced wholesale when
-	// max-concurrency changes; old in-flight goroutines keep releasing into
-	// the channel they captured.
-	sem chan struct{}
+	// A dispatch holds its slot through backoff, even when an annotation
+	// change restarts the fetch loop with a different concurrency limit.
+	activeDispatches atomic.Int64
 	// dispatchCtx parents the per-message context used for each in-flight
 	// HTTP call. It lives for the subscription's full lifetime so that
 	// restarting the fetch loop on an annotation change does not cancel
@@ -290,10 +287,6 @@ func NewConsumerManager(ctx context.Context, conn *nats.Conn, js nats.JetStreamC
 		shutdownStarted:       make(chan struct{}),
 	}
 
-	// Observable gauge: in-flight dispatches per trigger. len(sem) is the
-	// number of currently-held semaphore slots, which equals the number of
-	// dispatch goroutines this trigger has in flight. Read under m.mu so the
-	// subscription map is stable while the callback iterates.
 	if _, err := meter.Int64ObservableGauge(
 		"kn.eventing.broker.filter.dispatches.inflight",
 		metric.WithDescription("Current number of in-flight dispatch goroutines per trigger"),
@@ -301,7 +294,7 @@ func NewConsumerManager(ctx context.Context, conn *nats.Conn, js nats.JetStreamC
 			cm.mu.RLock()
 			defer cm.mu.RUnlock()
 			for _, sub := range cm.subscriptions {
-				obs.Observe(int64(len(sub.sem)), sub.handler.metricAttrs)
+				obs.Observe(sub.activeDispatches.Load(), sub.handler.metricAttrs)
 			}
 			return nil
 		}),
@@ -387,8 +380,8 @@ func (m *ConsumerManager) SubscribeTrigger(
 
 	if existing != nil {
 		// A slow management request must not prolong an obsolete route.
-		// Apply decreases now and only raise limits after confirmation.
-		retry, noRetry := existing.handler.limitDelivery(retryConfig, noRetryConfig, nil)
+		// Only a longer request timeout needs confirmation from JetStream.
+		retry, noRetry := existing.handler.limitRequestTimeout(retryConfig, noRetryConfig)
 		existing.handler.Update(trigger, subscriber, brokerIngressURL, deadLetterSink, retry, noRetry)
 	}
 
@@ -404,24 +397,18 @@ func (m *ConsumerManager) SubscribeTrigger(
 		if noRetryConfig != nil {
 			timeout = noRetryConfig.RequestTimeout
 		}
-		var retries int
-		if retryConfig != nil {
-			retries = retryConfig.RetryMax
-		}
-		// A NAK on the consumer's last attempt would skip the dead letter sink.
+		// A newly started filter must not consume from an older durable
+		// that can still exhaust its delivery limit during an interruption.
 		required := brokerutils.ConsumerAckWait(timeout)
-		if info.Config.AckWait < required || (info.Config.MaxDeliver > 0 && retries >= info.Config.MaxDeliver) {
+		if info.Config.AckWait < required || info.Config.MaxDeliver > 0 {
 			logger.Infow("waiting for JetStream delivery settings",
 				zap.Duration("ack_wait", info.Config.AckWait), zap.Duration("required_ack_wait", required),
-				zap.Int("max_deliver", info.Config.MaxDeliver), zap.Int("retries", retries))
+				zap.Int("max_deliver", info.Config.MaxDeliver))
 			err = controller.NewRequeueAfter(time.Second)
 		}
 	}
 	if existing != nil {
-		if info != nil {
-			if err != nil {
-				retryConfig, noRetryConfig = existing.handler.limitDelivery(retryConfig, noRetryConfig, info)
-			}
+		if err == nil {
 			existing.handler.updateDeliveryLimits(retryConfig, noRetryConfig)
 		}
 
@@ -488,6 +475,9 @@ func (m *ConsumerManager) SubscribeTrigger(
 	if err != nil {
 		return fmt.Errorf("failed to create trigger handler: %w", err)
 	}
+
+	handler.conn = m.conn
+	handler.shutdownStarted = m.shutdownStarted
 
 	// Resolve per-trigger fetch parameters.
 	// Trigger annotations take precedence; absent or invalid values fall back
@@ -563,7 +553,6 @@ func (m *ConsumerManager) SubscribeTrigger(
 func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *zap.SugaredLogger) {
 	fetchCtx, fetchCancel := context.WithCancel(ts.dispatchCtx)
 	stopCtx, stopFetch := context.WithCancel(fetchCtx)
-	ts.sem = make(chan struct{}, ts.maxConcurrency)
 	ts.stop = stopFetch
 	ts.cancel = fetchCancel
 	ts.done = make(chan struct{})
@@ -571,8 +560,15 @@ func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *
 	go m.fetchLoop(stopCtx, fetchCtx, ts, logger)
 }
 
+// Only one fetch loop adds dispatches. Until its next Fetch returns,
+// active dispatches from any generation of the loop can only finish.
+func (ts *TriggerSubscription) nextBatchSize() int {
+	available := ts.maxConcurrency - int(ts.activeDispatches.Load())
+	return max(0, min(available, ts.fetchBatchSize))
+}
+
 // fetchLoop continuously fetches messages from the pull consumer and dispatches
-// them concurrently. Before each fetch it checks how many semaphore slots are
+// them concurrently. Before each fetch it checks how many dispatch slots are
 // free and requests at most that many messages. This guarantees every fetched
 // message acquires its slot within microseconds — no message sits fetched-but-
 // unprocessed with JetStream's AckWait clock already running. When all slots
@@ -592,10 +588,9 @@ func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *
 //
 // Messages that Fetch returns are already delivered and their AckWait is
 // running, so the loop dispatches all of them even when it was stopped during
-// the Fetch. Dropping them would hold them until AckWait expires and spend one
-// of their delivery attempts. Only when ts.dispatchCtx is already canceled, so
-// no dispatch could finish, does the loop NAK them for redelivery once its
-// pull request has expired.
+// the Fetch. Dropping them would hold them until AckWait expires. If
+// ts.dispatchCtx is already canceled, the loop NAKs them for redelivery
+// once its pull request has expired.
 //
 // Spawned dispatches are tracked on the subscription-scoped inflight
 // WaitGroup, not a local one. The fetch loop itself does not wait on
@@ -604,8 +599,7 @@ func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *
 func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *TriggerSubscription, logger *zap.SugaredLogger) {
 	// A restart rewrites these fields only after done closes, so this
 	// generation's values are fixed for the loop's lifetime.
-	done, sem := ts.done, ts.sem
-	fetchBatchSize, fetchTimeout := ts.fetchBatchSize, ts.fetchTimeout
+	done, fetchTimeout := ts.done, ts.fetchTimeout
 	defer close(done)
 
 	for {
@@ -616,15 +610,8 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 		default:
 		}
 
-		// Determine how many messages to request this round.
-		// Cap the request to the number of free semaphore slots so every
-		// returned message can acquire its slot immediately — keeping the time
-		// between delivery and dispatch, which counts against AckWait, short.
-		// fetchLoop is the only goroutine that acquires slots, so cap(sem)-len(sem) is a
-		// stable lower bound: in-flight goroutines can only release slots
-		// between here and the acquire, never consume new ones.
-		available := cap(sem) - len(sem)
-		if available == 0 {
+		batchSize := ts.nextBatchSize()
+		if batchSize == 0 {
 			// All slots occupied. Wait one fetch interval so messages
 			// remain in the stream, then re-check.
 			select {
@@ -634,7 +621,6 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 			}
 			continue
 		}
-		batchSize := min(fetchBatchSize, available)
 
 		requestCtx, cancelFetch := context.WithTimeout(fetchCtx, fetchTimeout)
 		requestDeadline, _ := requestCtx.Deadline()
@@ -668,14 +654,11 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 			return
 		}
 		for _, msg := range msgs {
-			// Acquire a semaphore slot. This send never blocks: batchSize was
-			// capped to the free slots above, and only this loop acquires them.
-			sem <- struct{}{}
-
+			ts.activeDispatches.Add(1)
 			ts.inflight.Add(1)
 			go func() {
 				defer func() {
-					<-sem
+					ts.activeDispatches.Add(-1)
 					ts.inflight.Done()
 				}()
 

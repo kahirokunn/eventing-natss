@@ -97,6 +97,11 @@ type TriggerHandler struct {
 	metricAttrs metric.MeasurementOption
 	spanAttrs   []attribute.KeyValue
 
+	// During shutdown, finish active HTTP requests but return events
+	// waiting for a retry to the durable consumer.
+	conn            *nats.Conn
+	shutdownStarted <-chan struct{}
+
 	// Dispatcher for sending events
 	dispatcher *kncloudevents.Dispatcher
 
@@ -190,26 +195,21 @@ func (h *TriggerHandler) Update(
 	})
 }
 
-// limitDelivery keeps increases pending until JetStream can honor them.
-// A subscriber request keeps its original timeout. A lower retry limit
-// can still move its failure to the updated dead letter policy.
-func (h *TriggerHandler) limitDelivery(retry, noRetry *kncloudevents.RetryConfig, info *nats.ConsumerInfo) (*kncloudevents.RetryConfig, *kncloudevents.RetryConfig) {
+// limitRequestTimeout applies the new retry policy immediately while
+// keeping requests within the last confirmed AckWait.
+func (h *TriggerHandler) limitRequestTimeout(retry, noRetry *kncloudevents.RetryConfig) (*kncloudevents.RetryConfig, *kncloudevents.RetryConfig) {
 	h.configMu.RLock()
-	current := h.config
+	timeout := h.config.requestTimeout()
 	h.configMu.RUnlock()
 
-	if noRetry != nil && noRetry.RequestTimeout > current.requestTimeout() {
+	if noRetry != nil && noRetry.RequestTimeout > timeout {
 		cfg := *noRetry
-		cfg.RequestTimeout = current.requestTimeout()
+		cfg.RequestTimeout = timeout
 		noRetry = &cfg
 	}
-	if retry != nil {
+	if retry != nil && retry.RequestTimeout > timeout {
 		cfg := *retry
-		cfg.RequestTimeout = min(cfg.RequestTimeout, current.requestTimeout())
-		cfg.RetryMax = min(cfg.RetryMax, current.maxRetries())
-		if info != nil && info.Config.MaxDeliver > 0 {
-			cfg.RetryMax = min(cfg.RetryMax, info.Config.MaxDeliver-1)
-		}
+		cfg.RequestTimeout = timeout
 		retry = &cfg
 	}
 	return retry, noRetry
@@ -314,7 +314,7 @@ func (h *TriggerHandler) doHandle(ctx context.Context, msg *pendingDelivery) {
 	}
 
 	// Adopt the producer's trace context from the CloudEvent extensions and
-	// start a span that covers filter eval + dispatch + ack/nak/term. Using a
+	// start a span that covers filter eval, HTTP attempts and settlement. Using a
 	// stable span name keeps trace-UI aggregation usable; per-trigger details
 	// live in attributes so they can be filtered without fragmenting names.
 	ctx = tracing.ParseSpanContext(ctx, event)
@@ -384,54 +384,117 @@ func (h *TriggerHandler) doHandle(ctx context.Context, msg *pendingDelivery) {
 	)
 }
 
-// dispatchEvent sends the event to the subscriber and handles ack/nack
+// sendToSubscriber retries within one JetStream delivery. A nil result
+// means dispatch was interrupted and the message must stay pending.
+func (h *TriggerHandler) sendToSubscriber(ctx context.Context, event *cloudevents.Event, msg *pendingDelivery, config *handlerConfig, headers http.Header, te *TypeExtractorTransformer) (*kncloudevents.DispatchInfo, protocol.Result, error) {
+	var reconnects uint64
+	if h.conn != nil && config.maxRetries() > 0 {
+		reconnects = h.conn.Stats().Reconnects
+	}
+	span := trace.SpanFromContext(ctx)
+	for attemptNumber := 1; ; attemptNumber++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		span.SetAttributes(attribute.Int("subscriber.attempt", attemptNumber))
+		retry, attempt := h.startDispatchAttempt(ctx, config.noRetryConfig)
+		info, err := h.dispatcher.SendEvent(ctx, *event, config.subscriber,
+			kncloudevents.WithHeader(headers),
+			kncloudevents.WithTransformers(te),
+			kncloudevents.WithRetryConfig(retry),
+		)
+		if h.dispatchDuration != nil && info.Duration >= 0 {
+			h.dispatchDuration.Record(ctx, info.Duration.Seconds(), h.metricAttrs)
+		}
+		if errors.Is(err, context.Canceled) {
+			return info, nil, err
+		}
+
+		result := determineNatsResult(info.ResponseCode, err)
+		switch {
+		case protocol.IsACK(result):
+			h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberSuccess, err)
+			return info, result, err
+		case !protocol.IsNACK(result):
+			h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberPermanent, err)
+			return info, result, err
+		}
+
+		outcome := deliveryResultSubscriberRetry
+		if errors.Is(err, context.DeadlineExceeded) {
+			outcome = deliveryResultSubscriberTimeout
+		}
+		h.recordDispatchAttempt(ctx, attempt, outcome, err)
+		if attemptNumber > config.maxRetries() {
+			return info, result, err
+		}
+
+		response := &http.Response{StatusCode: info.ResponseCode, Header: info.ResponseHeader}
+		delay := jsutils.CalculateNakDelayForRetryNumber(attemptNumber, config.retryConfig, response)
+		logging.FromContext(ctx).Warnw("subscriber request failed, scheduling retry",
+			zap.Int("attempt", attemptNumber), zap.Int("response_code", info.ResponseCode),
+			zap.Duration("backoff", delay), zap.Error(err))
+		span.AddEvent("subscriber.retry", trace.WithAttributes(
+			attribute.Int("subscriber.attempt", attemptNumber),
+			attribute.Int("http.response.status_code", info.ResponseCode),
+			attribute.Int64("backoff.ms", delay.Milliseconds())))
+		if !h.waitForRetry(ctx, msg, delay, reconnects) {
+			return info, nil, err
+		}
+	}
+}
+
+// waitForRetry returns false when JetStream should redeliver instead.
+// A reconnect during backoff can hide missed progress updates. In that
+// case another filter may already be processing the same event.
+func (h *TriggerHandler) waitForRetry(ctx context.Context, msg *pendingDelivery, delay time.Duration, reconnects uint64) bool {
+	retryAt := time.Now().Add(delay)
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+		case <-h.shutdownStarted:
+		case <-time.After(delay):
+		}
+	}
+	if h.conn != nil && (!h.conn.IsConnected() || h.conn.Stats().Reconnects != reconnects) {
+		logging.FromContext(ctx).Warn("leaving event pending after NATS connection loss")
+		return false
+	}
+	// Also check for shutdown when the retry has no delay.
+	select {
+	case <-ctx.Done():
+	case <-h.shutdownStarted:
+	default:
+		return true
+	}
+
+	// No HTTP request is in flight. Preserve the remaining backoff and
+	// let the next filter resume without waiting for the full AckWait.
+	if err := msg.NakWithDelay(time.Until(retryAt)); err != nil {
+		logging.FromContext(ctx).Warnw("failed to return event during retry backoff", zap.Error(err))
+	}
+	return false
+}
+
 func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.Event, msg *pendingDelivery, config *handlerConfig) (*kncloudevents.DispatchInfo, error) {
 	logger := logging.FromContext(ctx)
+	span := trace.SpanFromContext(ctx)
+	if meta, err := msg.msg.Metadata(); err == nil {
+		span.SetAttributes(attribute.Int("delivery.attempt", int(meta.NumDelivered)))
+	}
 
 	additionalHeaders := tracing.ConvertEventToHttpHeader(event)
 	te := TypeExtractorTransformer("")
-
-	// Get retry number from message metadata
-	retryNumber := 1
-	if meta, err := msg.msg.Metadata(); err == nil {
-		retryNumber = int(meta.NumDelivered)
-	}
-
-	// Dispatch the message to trigger's destination
-	subscriberRetry, attempt := h.startDispatchAttempt(ctx, config.noRetryConfig)
-	dispatchInfo, err := h.dispatcher.SendEvent(ctx, *event, config.subscriber,
-		kncloudevents.WithHeader(additionalHeaders),
-		kncloudevents.WithTransformers(&te),
-		kncloudevents.WithRetryConfig(subscriberRetry),
-	)
-
-	// Record HTTP wall time with low-cardinality labels. Duration is left at
-	// kncloudevents.NoDuration (-1) when the request never made it onto the
-	// wire (e.g. request build / client creation failure); skip those.
-	if h.dispatchDuration != nil && dispatchInfo != nil && dispatchInfo.Duration >= 0 {
-		h.dispatchDuration.Record(ctx, dispatchInfo.Duration.Seconds(), h.metricAttrs)
-	}
-
-	// A canceled subscriber request is left pending for redelivery. A request
-	// timeout is a failed try and follows the same path as other failures.
-	if errors.Is(err, context.Canceled) {
+	dispatchInfo, result, err := h.sendToSubscriber(ctx, event, msg, config, additionalHeaders, &te)
+	if result == nil {
 		return dispatchInfo, err
 	}
-
-	result := determineNatsResult(dispatchInfo.ResponseCode, err)
-
-	span := trace.SpanFromContext(ctx)
-	span.SetAttributes(attribute.Int("delivery.attempt", retryNumber))
-
-	// Handle ack/nack/term based on result
-	switch {
-	case protocol.IsACK(result):
+	if protocol.IsACK(result) {
 		if config.brokerIngressURL != nil && len(dispatchInfo.ResponseBody) > 0 {
 			msg.extendAckWait()
 		}
 		ctx, cancel := settleContext(ctx, config)
 		defer cancel()
-		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberSuccess, err)
 		span.SetAttributes(attribute.String("nats.result", "ack"))
 		// If the subscriber returned a CloudEvent response, forward it to broker ingress for re-routing.
 		if config.brokerIngressURL != nil {
@@ -456,37 +519,6 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 			logger.Errorw("failed to ack message", zap.Error(err))
 		}
 		return dispatchInfo, err
-	case protocol.IsNACK(result):
-		subscriberResult := deliveryResultSubscriberRetry
-		if errors.Is(err, context.DeadlineExceeded) {
-			subscriberResult = deliveryResultSubscriberTimeout
-		}
-		h.recordDispatchAttempt(ctx, attempt, subscriberResult, err)
-		// If a retry reduction makes this the last attempt, use the
-		// sink from that same policy. The original request keeps its timeout.
-		h.configMu.RLock()
-		current := h.config
-		h.configMu.RUnlock()
-		if current != nil && retryNumber <= config.maxRetries() && retryNumber > current.maxRetries() {
-			config = current
-		}
-		if retryNumber <= config.maxRetries() {
-			ctx, cancel := settleContext(ctx, config)
-			defer cancel()
-			span.SetAttributes(attribute.String("nats.result", "nak"))
-			// Nack for retry
-			response := &http.Response{
-				StatusCode: dispatchInfo.ResponseCode,
-				Header:     dispatchInfo.ResponseHeader,
-			}
-			nakDelay := jsutils.CalculateNakDelayForRetryNumber(retryNumber, config.retryConfig, response)
-			if err := msg.NakWithDelay(nakDelay, nats.Context(ctx)); err != nil {
-				logger.Errorw("failed to nack message", zap.Error(err))
-			}
-			return dispatchInfo, err
-		}
-	default:
-		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberPermanent, err)
 	}
 
 	// Both exhausted retries and permanent failures go straight to the sink.
@@ -525,8 +557,8 @@ func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudev
 	logger := logging.FromContext(ctx)
 	msg.extendAckWait()
 
-	// Start with the full delivery policy, regardless of how many subscriber
-	// attempts JetStream has already made. Never mutate the shared snapshot.
+	// The sink gets its own retries under the same delivery policy.
+	// Never mutate the shared snapshot.
 	cfg := kncloudevents.NoRetries()
 	if config.retryConfig != nil {
 		cfg = *config.retryConfig

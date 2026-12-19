@@ -30,22 +30,34 @@ import (
 	"knative.dev/eventing-natss/pkg/broker/constants"
 )
 
-// TestReconcileTrigger_RequestTimeout verifies that each subscriber request
-// times out after the delivery timeout, with the same default and parsing the
-// Trigger reconciler uses for the consumer's AckWait.
-func TestReconcileTrigger_RequestTimeout(t *testing.T) {
+// The filter enforces the effective retry limit and request timeout.
+func TestReconcileTrigger_DeliveryLimits(t *testing.T) {
 	stringPtr := func(s string) *string { return &s }
 	tests := []struct {
-		name     string
-		delivery *eventingduckv1.DeliverySpec
-		want     time.Duration
+		name           string
+		delivery       *eventingduckv1.DeliverySpec
+		brokerDelivery *eventingduckv1.DeliverySpec
+		wantRetries    int
+		want           time.Duration
 	}{{
 		name: "unset delivery uses the default",
 		want: 30 * time.Second,
 	}, {
-		name:     "delivery timeout",
-		delivery: &eventingduckv1.DeliverySpec{Timeout: stringPtr("PT5S")},
-		want:     5 * time.Second,
+		name:           "inherit Broker retries",
+		brokerDelivery: &eventingduckv1.DeliverySpec{Retry: int32Ptr(3)},
+		wantRetries:    3,
+		want:           30 * time.Second,
+	}, {
+		name:           "Trigger retries replace Broker retries",
+		brokerDelivery: &eventingduckv1.DeliverySpec{Retry: int32Ptr(3)},
+		delivery:       &eventingduckv1.DeliverySpec{Retry: int32Ptr(1)},
+		wantRetries:    1,
+		want:           30 * time.Second,
+	}, {
+		name:           "Trigger timeout alone opts out of Broker retries",
+		brokerDelivery: &eventingduckv1.DeliverySpec{Retry: int32Ptr(3)},
+		delivery:       &eventingduckv1.DeliverySpec{Timeout: stringPtr("PT5S")},
+		want:           5 * time.Second,
 	}, {
 		name: "delivery timeout with another invalid field",
 		delivery: &eventingduckv1.DeliverySpec{
@@ -60,6 +72,7 @@ func TestReconcileTrigger_RequestTimeout(t *testing.T) {
 			ctx := logging.WithLogger(context.Background(), logging.FromContext(context.TODO()))
 			broker := newReadyTestBroker(testNamespace, testBrokerName, constants.BrokerClassName)
 			trigger := newTestTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "http://subscriber.example.com")
+			broker.Spec.Delivery = tc.brokerDelivery
 			trigger.Spec.Delivery = tc.delivery
 			triggerUID := string(trigger.UID)
 
@@ -84,6 +97,9 @@ func TestReconcileTrigger_RequestTimeout(t *testing.T) {
 				t.Fatalf("ReconcileTrigger() unexpected error: %v", err)
 			}
 			config := snapshotHandlerConfig(t, cm.subscriptions[triggerUID].handler)
+			if got := config.maxRetries(); got != tc.wantRetries {
+				t.Errorf("RetryMax = %d, want %d", got, tc.wantRetries)
+			}
 			if config.noRetryConfig == nil {
 				t.Fatal("handler noRetryConfig is nil")
 			}

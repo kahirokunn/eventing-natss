@@ -149,6 +149,14 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	toAddSubs := expectedSubs.Difference(currentSubs)
 	toRemoveSubs := currentSubs.Difference(expectedSubs)
 	toUpdateSubs := currentSubs.Intersection(expectedSubs)
+	// A failed durable deletion can leave a UID with no local binding.
+	// If it is desired again, subscribe instead of updating a missing binding.
+	for uid := range toUpdateSubs {
+		if d.consumers[types.UID(uid)] == nil {
+			toUpdateSubs.Delete(uid)
+			toAddSubs.Insert(uid)
+		}
+	}
 
 	nextSubs := sets.New[string]()
 	var subErrs commonerr.SubscriberErrors
@@ -192,12 +200,18 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	for _, toRemove := range toRemoveSubs.UnsortedList() {
 		subLogger := logger.With(zap.String("sub_uid", toRemove))
 		subLogger.Debugw("extraneous subscription configured for dispatcher, unsubscribing")
-		err := d.unsubscribe(ctx, config, types.UID(toRemove), isLeader)
-		if err != nil {
-			subErrs.AddError(toRemove, err)
+		uid := types.UID(toRemove)
+		if consumer, ok := d.consumers[uid]; ok {
+			delete(d.consumers, uid)
+			subErrs.AddError(toRemove, consumer.Close())
 		}
-
-		nextSubs.Delete(toRemove)
+		if isLeader {
+			if err := d.deleteConsumer(ctx, config, toRemove); err != nil {
+				// Keep the UID for the next reconciliation without closing twice.
+				nextSubs.Insert(toRemove)
+				subErrs.AddError(toRemove, err)
+			}
+		}
 	}
 
 	d.channelSubscribers[channelNamespacedName] = nextSubs
@@ -320,32 +334,6 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 	return 0, nil
 }
 
-func (d *Dispatcher) unsubscribe(ctx context.Context, config ChannelConfig, uid types.UID, isLeader bool) (err error) {
-	consumer, ok := d.consumers[uid]
-	if !ok {
-		return fmt.Errorf(
-			"unable to unsubscribe, Consumer is not present in consumers map for UID: %s",
-			string(uid),
-		)
-	}
-
-	delete(d.consumers, uid)
-
-	defer func() {
-		if isLeader {
-			if err2 := d.deleteConsumer(ctx, config, string(uid)); err2 != nil {
-				if err == nil {
-					err = err2
-				} else {
-					err = fmt.Errorf("failed to deleteConsumer after failed consumer.Close(): %s: %w", err2.Error(), err)
-				}
-			}
-		}
-	}()
-
-	return consumer.Close()
-}
-
 // getOrEnsureConsumer obtains the current ConsumerInfo for this Subscription, updating/creating one if the dispatcher
 // is a leader.
 func (d *Dispatcher) getOrEnsureConsumer(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (*nats.ConsumerInfo, error) {
@@ -375,7 +363,7 @@ func (d *Dispatcher) deleteConsumer(ctx context.Context, config ChannelConfig, u
 	logger := logging.FromContext(ctx)
 	consumerName := d.consumerNameFunc(uid)
 
-	if err := d.js.DeleteConsumer(config.StreamName, consumerName); err != nil {
+	if err := d.js.DeleteConsumer(config.StreamName, consumerName); err != nil && !errors.Is(err, nats.ErrConsumerNotFound) && !errors.Is(err, nats.ErrStreamNotFound) {
 		logger.Errorw("failed to delete JetStream Consumer", zap.Error(err))
 		return err
 	}

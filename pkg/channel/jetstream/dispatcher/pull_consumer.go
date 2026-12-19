@@ -74,8 +74,7 @@ type PullConsumer struct {
 	dispatchDuration metric.Float64Histogram
 	tracer           trace.Tracer
 
-	natsConsumer     *nats.Subscription
-	natsConsumerInfo *nats.ConsumerInfo
+	natsConsumer *nats.Subscription
 
 	logger *zap.SugaredLogger
 
@@ -95,6 +94,9 @@ func NewPullConsumer(ctx context.Context, consumer *nats.Subscription, subscript
 	}
 
 	logger := logging.FromContext(ctx)
+	if subscription.ackWait == 0 {
+		subscription.ackWait = consumerInfo.Config.AckWait
+	}
 	updatePullSubscriptionConfig(channelConfig, &subscription)
 
 	tp := otel.GetTracerProvider()
@@ -106,8 +108,7 @@ func NewPullConsumer(ctx context.Context, consumer *nats.Subscription, subscript
 		channelName:      channelConfig.Name,
 		tracer:           tp.Tracer(scopeName),
 
-		natsConsumer:     consumer,
-		natsConsumerInfo: consumerInfo,
+		natsConsumer: consumer,
 
 		logger: logger,
 
@@ -191,7 +192,6 @@ func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBa
 			go func() {
 				defer wg.Done()
 				ctx := logging.WithLogger(ctx, c.logger.With(zap.String("msg_id", natsMsg.Header.Get(nats.MsgIdHdr))))
-				//msg := internal.NewMessage(ctx, natsMsg, c.natsConsumerInfo.Config.AckWait)
 
 				if err := c.handleMessage(ctx, natsMsg); err != nil {
 					// handleMessage only errors if the message cannot be finished, any other error
@@ -206,10 +206,10 @@ func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBa
 }
 
 func (c *PullConsumer) UpdateSubscription(config *ChannelConfig, sub Subscription) {
-	// wait for any pending messages to be processed with the old subscription
 	c.subMu.Lock()
 	defer c.subMu.Unlock()
 
+	sub = sub.withDeliveryLimits(c.sub, config)
 	c.sub = sub
 	updatePullSubscriptionConfig(config, &sub)
 }
@@ -231,11 +231,10 @@ func updatePullSubscriptionConfig(config *ChannelConfig, sub *Subscription) {
 }
 
 func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err error) {
-	// ensure that c.sub is not modified while we are handling a message
 	c.subMu.RLock()
-	defer c.subMu.RUnlock()
-
-	ctx, finish := context.WithTimeout(ctx, c.natsConsumerInfo.Config.AckWait)
+	sub := c.sub
+	c.subMu.RUnlock()
+	ctx, finish := context.WithTimeout(ctx, sub.ackWait)
 	defer finish()
 
 	logger := logging.FromContext(ctx)
@@ -263,8 +262,8 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 		ctx,
 		eventingtracing.SubscriptionMessagingDestination(
 			types.NamespacedName{
-				Name:      c.sub.Name,
-				Namespace: c.sub.Namespace,
+				Name:      sub.Name,
+				Namespace: sub.Namespace,
 			},
 		),
 		"send",
@@ -272,7 +271,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 	ctx = observability.WithMinimalEventLabels(ctx, event)
 
 	ctx = tracing.ParseSpanContext(ctx, event)
-	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(c.sub.UID))
+	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(sub.UID))
 	defer func() {
 		if span.IsRecording() {
 			// add full event labels here so that they only populate the span, and not any metrics
@@ -289,12 +288,12 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 		c.dispatcher,
 		ctx,
 		message,
-		c.sub.Subscriber,
-		c.natsConsumerInfo.Config.AckWait,
+		sub.Subscriber,
+		sub.ackWait,
 		msg,
-		WithReply(c.sub.Reply),
-		WithDeadLetterSink(c.sub.DeadLetter),
-		WithRetryConfig(c.sub.RetryConfig),
+		WithReply(sub.Reply),
+		WithDeadLetterSink(sub.DeadLetter),
+		WithRetryConfig(sub.RetryConfig),
 		WithTransformers(&te),
 		WithHeader(additionalHeaders),
 	)

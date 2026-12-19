@@ -105,8 +105,18 @@ func TestProcessDispatchResultRetriesPerSpec(t *testing.T) {
 			if meta.NumDelivered != 2 {
 				t.Errorf("NumDelivered = %d, want 2", meta.NumDelivered)
 			}
-			if err := redelivered[0].Term(); err != nil {
-				t.Errorf("Term: %v", err)
+			// The durable can still allow unlimited deliveries while the new
+			// limit waits for pending messages to settle.
+			retry := kncloudevents.NoRetries()
+			retry.RetryMax = 1
+			processDispatchResult(ctx, redelivered[0], &retry, int(meta.NumDelivered),
+				&kncloudevents.DispatchInfo{ResponseCode: tt.code}, true, errors.New("last attempt failed"))
+			info, err := sub.ConsumerInfo()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.NumAckPending != 0 {
+				t.Errorf("exhausted delivery still pending after retry limit change")
 			}
 		})
 	}

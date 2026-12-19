@@ -23,6 +23,7 @@ import (
 	"fmt"
 	nethttp "net/http"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
@@ -152,6 +153,7 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 
 	nextSubs := sets.New[string]()
 	var subErrs commonerr.SubscriberErrors
+	var retryUpdate bool
 	for _, sub := range config.Subscriptions {
 
 		uid := string(sub.UID)
@@ -164,14 +166,14 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 
 		if toUpdateSubs.Has(uid) {
 			subLogger.Debugw("updating existing subscription")
-			_ = d.updateSubscription(logging.WithLogger(ctx, subLogger), config, sub, isLeader)
+			err = d.updateSubscription(ctx, config, sub, isLeader)
 		}
 
 		if toAddSubs.Has(uid) {
 			subLogger.Debugw("subscription not configured for dispatcher, subscribing")
 			status, err = d.subscribe(logging.WithLogger(ctx, subLogger), config, sub, isLeader)
 		} else {
-			subLogger.Debugw("subscription already up to date")
+			// Keep the local binding even if refreshing its configuration failed.
 			status = SubscriberStatusTypeUpToDate
 		}
 
@@ -184,7 +186,11 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 			nextSubs.Delete(uid)
 		}
 
-		if err != nil {
+		if errors.Is(err, errConsumerPending) {
+			subLogger.Debug("waiting for the leader to update consumer settings")
+			retryUpdate = true
+		} else if err != nil {
+			subLogger.Errorw("failed to reconcile subscription", zap.Error(err))
 			subErrs.AddError(uid, err)
 		}
 	}
@@ -207,40 +213,43 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	if len(subErrs) > 0 {
 		return subErrs
 	}
+	if retryUpdate {
+		return errConsumerPending
+	}
 
 	return nil
 }
 
+var errConsumerPending = errors.New("consumer settings pending")
+
 func (d *Dispatcher) updateSubscription(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) error {
-	logger := logging.FromContext(ctx)
-	d.consumers[sub.UID].UpdateSubscription(&config, sub)
-	consumerName := d.consumerNameFunc(string(sub.UID))
-
-	if isLeader {
-		deliverSubject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
-
-		consInfo, err := d.js.ConsumerInfo(config.StreamName, consumerName)
-		if err != nil {
-			logger.Warnw("failed to get consumer to update", zap.Error(err),
-				zap.String("consumer", consumerName), zap.String("stream", config.StreamName))
-		}
-
-		var consumerConfig *nats.ConsumerConfig
-		// we do not allow update existing consumers from push consumer to pull
-		if isPushConsumer(consInfo) {
-			consumerConfig = buildPushConsumerConfig(consumerName, deliverSubject, config.ConsumerConfigTemplate, sub.RetryConfig)
-		} else {
-			consumerConfig = buildPullConsumerConfig(consumerName, config.ConsumerConfigTemplate, sub.RetryConfig)
-		}
-
-		_, err = d.js.UpdateConsumer(config.StreamName, consumerConfig)
-		if err != nil {
-			logger.Errorw("failed to update queue subscription for consumer", zap.Error(err))
-			return err
-		}
+	consumer := d.consumers[sub.UID]
+	sub.ackWait = 0
+	consumer.UpdateSubscription(&config, sub)
+	info, err := d.getOrEnsureConsumer(ctx, config, sub, isLeader)
+	if info != nil {
+		consumer.UpdateSubscription(&config, sub.forConsumer(&config, info))
 	}
+	return err
+}
 
-	return nil
+// A follower can bind before the leader has applied the new limits. Only
+// cap the retry count when the sink must run before the last server attempt.
+// Without a sink, JetStream can honor a higher limit as soon as it changes.
+func (sub Subscription) forConsumer(config *ChannelConfig, info *nats.ConsumerInfo) Subscription {
+	sub.ackWait = min(info.Config.AckWait, sub.effectiveAckWait(config))
+	return sub.withMaxDeliver(info.Config.MaxDeliver)
+}
+
+func deliverySettingsMatch(info *nats.ConsumerInfo, desired *nats.ConsumerConfig) bool {
+	// JetStream supplies these defaults for explicit acknowledgements.
+	if desired.AckWait == 0 {
+		desired.AckWait = 30 * time.Second
+	}
+	if desired.MaxDeliver == 0 {
+		desired.MaxDeliver = -1
+	}
+	return info.Config.AckWait == desired.AckWait && info.Config.MaxDeliver == desired.MaxDeliver
 }
 
 func isPushConsumer(info *nats.ConsumerInfo) bool {
@@ -252,17 +261,16 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 
 	info, err := d.getOrEnsureConsumer(ctx, config, sub, isLeader)
 	logger.Debugw("ConsumerInfo created", zap.Any("ConsumerInfo", info))
-	if err != nil {
-		if errors.Is(err, nats.ErrConsumerNotFound) {
-			//	this error can only occur if the dispatcher is not the leader
-			logger.Infow("dispatcher not leader and consumer does not exist yet")
-			return SubscriberStatusTypeSkipped, nil
+	if info == nil {
+		if errors.Is(err, errConsumerPending) {
+			return SubscriberStatusTypeSkipped, err
 		}
-
 		logger.Errorw("failed to getOrEnsureConsumer during subscribe")
 		return SubscriberStatusTypeError, err
 	}
 
+	pending := err
+	sub = sub.forConsumer(&config, info)
 	var consumer Consumer
 	if isPushConsumer(info) {
 		pushConsumer := &PushConsumer{
@@ -271,7 +279,6 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			channelNamespace: config.Namespace,
 			logger:           logger,
 			ctx:              ctx,
-			natsConsumerInfo: info,
 		}
 		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
 			nats.Bind(info.Stream, info.Name), nats.ManualAck())
@@ -317,7 +324,7 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 
 	d.consumers[sub.UID] = consumer
 
-	return 0, nil
+	return SubscriberStatusTypeCreated, pending
 }
 
 func (d *Dispatcher) unsubscribe(ctx context.Context, config ChannelConfig, uid types.UID, isLeader bool) (err error) {
@@ -349,26 +356,65 @@ func (d *Dispatcher) unsubscribe(ctx context.Context, config ChannelConfig, uid 
 // getOrEnsureConsumer obtains the current ConsumerInfo for this Subscription, updating/creating one if the dispatcher
 // is a leader.
 func (d *Dispatcher) getOrEnsureConsumer(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (*nats.ConsumerInfo, error) {
-	logger := logging.FromContext(ctx)
-
-	consumerName := d.consumerNameFunc(string(sub.UID))
-
-	if isLeader {
-		deliverSubject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
-		consumerConfig := buildConsumerConfig(ctx, &config, consumerName, deliverSubject, sub.RetryConfig)
-
-		// AddConsumer is idempotent so this will either create the consumer, update to match expected config, or no-op
-		info, err := d.js.AddConsumer(config.StreamName, consumerConfig)
-		if err != nil {
-			logger.Errorw("failed to add consumer")
-			return nil, err
+	name := d.consumerNameFunc(string(sub.UID))
+	info, err := d.js.ConsumerInfo(config.StreamName, name)
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		if !isLeader {
+			return nil, errConsumerPending
 		}
-
-		return info, nil
+		subject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
+		desired := buildConsumerConfig(ctx, &config, name, subject, sub.RetryConfig)
+		// Recreate a lost durable with the type of the local binding.
+		if c := d.consumers[sub.UID]; c != nil {
+			if c.ConsumerType() == PushConsumerType {
+				desired = buildPushConsumerConfig(name, subject, config.ConsumerConfigTemplate, sub.RetryConfig)
+			} else {
+				desired = buildPullConsumerConfig(name, config.ConsumerConfigTemplate, sub.RetryConfig)
+			}
+		}
+		return d.js.AddConsumer(config.StreamName, desired)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get consumer %s: %w", name, err)
 	}
 
-	// dispatcher isn't leader, try and retrieve an existing consumer
-	return d.js.ConsumerInfo(config.StreamName, consumerName)
+	// AddConsumer only compares existing durables. Refresh them on startup
+	// as well as on subsequent reconciles, preserving their binding type.
+	var desired *nats.ConsumerConfig
+	if isPushConsumer(info) {
+		desired = buildPushConsumerConfig(name, info.Config.DeliverSubject, config.ConsumerConfigTemplate, sub.RetryConfig)
+	} else {
+		desired = buildPullConsumerConfig(name, config.ConsumerConfigTemplate, sub.RetryConfig)
+	}
+	matched := deliverySettingsMatch(info, desired)
+	if isLeader {
+		// Handlers already in flight may still be using the previous timeout
+		// or retry budget. New deliveries use the shorter local limits now.
+		shorter := desired.AckWait < info.Config.AckWait
+		fewer := desired.MaxDeliver > 0 && (info.Config.MaxDeliver < 0 || desired.MaxDeliver < info.Config.MaxDeliver)
+		pending := info.NumAckPending > 0 && (shorter || fewer)
+		if pending {
+			if shorter {
+				desired.AckWait = info.Config.AckWait
+			}
+			if fewer {
+				desired.MaxDeliver = info.Config.MaxDeliver
+			}
+		}
+		updated, err := d.js.UpdateConsumer(config.StreamName, desired)
+		if err != nil {
+			// Keep serving the existing durable and report the failed refresh.
+			return info, fmt.Errorf("update consumer %s: %w", name, err)
+		}
+		if pending {
+			return updated, errConsumerPending
+		}
+		return updated, nil
+	}
+	if !matched {
+		return info, errConsumerPending
+	}
+	return info, nil
 }
 
 func (d *Dispatcher) deleteConsumer(ctx context.Context, config ChannelConfig, uid string) error {

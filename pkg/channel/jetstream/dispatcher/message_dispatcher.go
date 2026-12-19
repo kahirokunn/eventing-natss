@@ -267,8 +267,9 @@ func processDispatchResult(ctx context.Context, msg *nats.Msg, retryConfig *kncl
 			zap.Error(err),
 			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
 
-		if retriable {
-			// tell JSM to redeliver the message later
+		// JetStream can still have a higher MaxDeliver while the durable
+		// waits for pending deliveries to settle before reducing its limit.
+		if retriable && (retryConfig == nil || retryNumber <= retryConfig.RetryMax) {
 			result = protocol.NewReceipt(false, "%w", err)
 		} else {
 			result = err

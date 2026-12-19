@@ -173,6 +173,60 @@ func TestDeliveryTimeout_ExtendsAckWaitForReply(t *testing.T) {
 	require.Empty(t, replies, "reply was forwarded more than once")
 }
 
+func TestFailedCloudEventReplyDeadLettersOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		truncated        bool
+		ingressCode      int
+		wantIngressCalls int
+		wantDeadLetter   bool
+	}{
+		{"truncated reply", true, http.StatusNoContent, 0, true},
+		{"ingress rejection", false, http.StatusBadRequest, 1, true},
+		{"forwarded reply", false, http.StatusNoContent, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := make(chan string, 4)
+			subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts <- r.Header.Get("Ce-Id")
+				w.Header().Set("Content-Type", "application/cloudevents+json")
+				if tc.truncated {
+					w.Header().Set("Content-Length", "500")
+				}
+				_, _ = io.WriteString(w, `{"specversion":"1.0","id":"reply","source":"test/reply","type":"test.reply"}`)
+			}))
+			t.Cleanup(subscriber.Close)
+			replies := make(chan string, 8)
+			ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				replies <- r.Header.Get("Ce-Id")
+				w.WriteHeader(tc.ingressCode)
+			}))
+			t.Cleanup(ingress.Close)
+			deadLetters := make(chan string, 4)
+			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				deadLetters <- r.Header.Get("Ce-Id")
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(sink.Close)
+			_, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, ingress.URL, sink.URL,
+				&kncloudevents.RetryConfig{RetryMax: 2}, time.Second, brokerutils.ConsumerAckWait(time.Second))
+			publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "original")
+			waitTimeoutMessageSettled(t, js, stream, consumer)
+			require.Len(t, attempts, 1)
+			require.Len(t, replies, tc.wantIngressCalls)
+			if tc.wantIngressCalls != 0 {
+				require.Equal(t, "reply", <-replies)
+			}
+			if tc.wantDeadLetter {
+				require.Len(t, deadLetters, 1)
+				require.Equal(t, "original", <-deadLetters)
+			} else {
+				require.Empty(t, deadLetters)
+			}
+		})
+	}
+}
+
 func TestDeliveryTimeout_UnsubscribeFinishesDeadLetter(t *testing.T) {
 	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -209,11 +263,34 @@ func TestDeliveryTimeout_UnsubscribeFinishesDeadLetter(t *testing.T) {
 	require.Empty(t, started, "dead letter request was retried")
 }
 
-func TestDeliveryTimeout_CanceledSubscriberStaysPending(t *testing.T) {
+func TestDeliveryTimeout_CancellationAndSubscriberAcknowledgment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		wantPending bool
+	}{
+		{"before response", "", true},
+		{"while reading CloudEvent reply", "application/cloudevents+json", true},
+		{"after acceptance without a reply", "text/plain", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCanceledSubscriber(t, tc.contentType, tc.wantPending)
+		})
+	}
+}
+
+func testCanceledSubscriber(t *testing.T, contentType string, wantPending bool) {
 	started := make(chan struct{}, 10)
 	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		started <- struct{}{}
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Content-Length", "500")
+			_, _ = io.WriteString(w, "{")
+			w.(http.Flusher).Flush()
+		} else {
+			started <- struct{}{}
+		}
 		<-r.Context().Done()
 	}))
 	t.Cleanup(subscriber.Close)
@@ -223,14 +300,34 @@ func TestDeliveryTimeout_CanceledSubscriberStaysPending(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(dls.Close)
-	cm, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, "", dls.URL,
+	cm, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, dls.URL, dls.URL,
 		&kncloudevents.RetryConfig{}, 5*time.Second, brokerutils.ConsumerAckWait(5*time.Second))
+	if contentType != "" {
+		// Cancel after the client has seen the successful headers, not
+		// merely after the server flushed them.
+		h := cm.subscriptions["timeout-trigger"].handler
+		cfg := snapshotHandlerConfig(t, h)
+		request := *cfg.noRetryConfig
+		request.CheckRetry = func(_ context.Context, resp *http.Response, _ error) (bool, error) {
+			if resp != nil {
+				started <- struct{}{}
+			}
+			return false, nil
+		}
+		cfg.noRetryConfig = &request
+		h.replaceConfig(&cfg)
+	}
 	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "canceled-event")
 	receiveWithin(t, started, "subscriber request did not start")
 	require.NoError(t, cm.UnsubscribeTrigger("timeout-trigger"))
 	info, err := js.ConsumerInfo(stream, consumer)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, info.NumAckPending)
-	require.Zero(t, info.AckFloor.Stream)
+	if wantPending {
+		require.EqualValues(t, 1, info.NumAckPending)
+		require.Zero(t, info.AckFloor.Stream)
+	} else {
+		require.Zero(t, info.NumAckPending)
+		require.EqualValues(t, 1, info.AckFloor.Stream)
+	}
 	require.Empty(t, deliveries, "canceled request must not go to the dead letter sink")
 }

@@ -298,21 +298,28 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 		}
 		consumer = pushConsumer
 	} else {
-		natsSub, err := d.js.PullSubscribe(".>", info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
+		subject := info.Config.FilterSubject
+		if subject == "" {
+			subject = ">"
+		}
+		natsSub, err := d.js.PullSubscribe(subject, info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
 		if err != nil {
 			logger.Errorw("failed to pull subscribe to jetstream", zap.Error(err))
 			return SubscriberStatusTypeError, err
 		}
-		consumer, err = NewPullConsumer(ctx, natsSub, sub, d.dispatcher, &config)
+		pull, err := NewPullConsumer(ctx, natsSub, sub, d.dispatcher, &config)
 		if err != nil {
-			logger.Errorw("failed to create pull consumer", zap.Error(err))
+			_ = natsSub.Unsubscribe()
+			return SubscriberStatusTypeError, fmt.Errorf("create pull consumer: %w", err)
+		}
+		// Mark it started before exposing it to a concurrent Close. The fetch
+		// loop must never hold the dispatcher reconciliation lock.
+		if err := pull.checkStart(); err != nil {
+			_ = natsSub.Unsubscribe()
 			return SubscriberStatusTypeError, err
 		}
-		err = consumer.(*PullConsumer).Start()
-		if err != nil {
-			logger.Errorw("failed to start pull consumer", zap.Error(err))
-			return SubscriberStatusTypeError, err
-		}
+		consumer = pull
+		go pull.run()
 	}
 
 	d.consumers[sub.UID] = consumer

@@ -62,7 +62,7 @@ var (
 
 func init() {
 	fetchSize, err := strconv.Atoi(os.Getenv(fetchBatchSizeEnv))
-	if err == nil {
+	if err == nil && fetchSize > 0 {
 		FetchBatchSize = fetchSize
 	}
 }
@@ -142,6 +142,11 @@ func (c *PullConsumer) Start() error {
 	if err := c.checkStart(); err != nil {
 		return err
 	}
+	c.run()
+	return nil
+}
+
+func (c *PullConsumer) run() {
 	defer close(c.closed)
 
 	ctx := logging.WithLogger(context.Background(), c.logger)
@@ -158,17 +163,26 @@ func (c *PullConsumer) Start() error {
 	defer cancel()
 
 	for {
-		batch, err := c.natsConsumer.FetchBatch(FetchBatchSize, nats.MaxWait(c.sub.PullSubscription.FetchMaxWait))
-		if err != nil {
-			c.logger.Errorw("Failed to fetch messages", zap.Error(err), zap.String("consumer", c.sub.Name))
+		select {
+		case <-c.closing:
+			return
+		default:
 		}
-
-		if err := c.consumeMessages(ctx, batch, &wg); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
+		c.subMu.RLock()
+		sub := c.sub
+		c.subMu.RUnlock()
+		batch, err := c.natsConsumer.FetchBatch(sub.PullSubscription.FetchBatchSize, nats.MaxWait(sub.PullSubscription.FetchMaxWait))
+		if err != nil {
+			c.logger.Errorw("Failed to fetch messages", zap.Error(err), zap.String("consumer", sub.Name))
+			select {
+			case <-c.closing:
+				return
+			case <-time.After(FetchMaxWaitDefault):
+				continue
 			}
-
-			return err
+		}
+		if err := c.consumeMessages(ctx, batch, &wg); err != nil {
+			return
 		}
 	}
 }
@@ -210,24 +224,21 @@ func (c *PullConsumer) UpdateSubscription(config *ChannelConfig, sub Subscriptio
 	c.subMu.Lock()
 	defer c.subMu.Unlock()
 
-	c.sub = sub
 	updatePullSubscriptionConfig(config, &sub)
+	c.sub = sub
 }
 
 func updatePullSubscriptionConfig(config *ChannelConfig, sub *Subscription) {
-	if sub.PullSubscription == nil {
-		sub.PullSubscription = &PullSubscription{}
+	pull := &PullSubscription{FetchBatchSize: FetchBatchSize, FetchMaxWait: FetchMaxWaitDefault}
+	if template := config.ConsumerConfigTemplate; template != nil {
+		if template.FetchBatchSize > 0 {
+			pull.FetchBatchSize = template.FetchBatchSize
+		}
+		if template.FetchMaxWait.Duration > 0 {
+			pull.FetchMaxWait = template.FetchMaxWait.Duration
+		}
 	}
-
-	sub.PullSubscription.FetchBatchSize = config.ConsumerConfigTemplate.FetchBatchSize
-	if config.ConsumerConfigTemplate.FetchBatchSize == 0 {
-		sub.PullSubscription.FetchBatchSize = FetchBatchSize
-	}
-
-	sub.PullSubscription.FetchMaxWait = config.ConsumerConfigTemplate.FetchMaxWait.Duration
-	if config.ConsumerConfigTemplate.FetchMaxWait.Duration == 0 {
-		sub.PullSubscription.FetchMaxWait = FetchMaxWaitDefault
-	}
+	sub.PullSubscription = pull
 }
 
 func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err error) {
@@ -327,16 +338,13 @@ func (c *PullConsumer) Close() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
+	if !c.started {
+		return ErrConsumerClosed
+	}
 	close(c.closing)
-
 	<-c.closed
-
-	// allow reusing the consumer - not sure if this is required but adds negligible overhead.
 	c.started = false
-	c.closing = make(chan struct{})
-	c.closed = make(chan struct{})
-
-	return nil
+	return c.natsConsumer.Unsubscribe()
 }
 
 // checkStart ensures that the consumer is not already running and marks it as started.
@@ -344,6 +352,9 @@ func (c *PullConsumer) checkStart() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
+	if !c.natsConsumer.IsValid() {
+		return ErrConsumerClosed
+	}
 	if c.started {
 		return errors.New("consumer already started")
 	}

@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -683,4 +684,75 @@ func TestReconcile(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTriggerDeliveryWaitsForResolvedDeadLetterSink(t *testing.T) {
+	ctx := logCtx()
+	brokers := newFakeBrokerLister()
+	brokers.addBroker(newReadyTestBroker(testNamespace, testBrokerName, constants.BrokerClassName))
+	trigger := newTestTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "http://subscriber.example.com")
+	trigger.Generation = 1
+	trigger.Status.ObservedGeneration = 1
+	trigger.Status.InitializeConditions()
+	trigger.Status.MarkSubscriberResolvedSucceeded()
+	trigger.Status.MarkDeadLetterSinkNotConfigured()
+	trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{Retry: int32Ptr(2)}
+	h := newTestHandler(t, ctx, "http://subscriber.example.com", "")
+	t.Cleanup(h.Cleanup)
+	manager := withLifecycleState(&ConsumerManager{
+		logger: logging.FromContext(ctx), ctx: ctx,
+		subscriptions: map[string]*TriggerSubscription{string(trigger.UID): {handler: h, trigger: trigger}},
+	})
+	r := NewFilterReconciler(ctx, nil, brokers, manager)
+	require.NoError(t, r.ReconcileTrigger(ctx, trigger))
+
+	next := trigger.DeepCopy()
+	next.Generation++
+	sink := apis.HTTP("new-sink.example.com")
+	next.Spec.Delivery = &eventingduckv1.DeliverySpec{Retry: int32Ptr(0), DeadLetterSink: &duckv1.Destination{URI: sink}}
+	next.Spec.Filter = &eventingv1.TriggerFilter{Attributes: map[string]string{"type": "allowed"}}
+	checkPending := func() {
+		t.Helper()
+		require.NoError(t, r.ReconcileTrigger(ctx, next))
+		active := snapshotHandlerConfig(t, h)
+		require.Equal(t, 2, active.retryConfig.RetryMax)
+		require.Nil(t, active.deadLetterSink)
+		require.NotNil(t, active.filter)
+	}
+	checkPending()
+	next = next.DeepCopy()
+	next.Status.ObservedGeneration = next.Generation
+	next.Status.DeadLetterSinkURI = apis.HTTP("stale-sink.example.com")
+	next.Status.MarkDeadLetterSinkResolvedFailed("NotFound", "service unavailable")
+	checkPending()
+	next = next.DeepCopy()
+	next.Status.DeadLetterSinkURI = sink
+	next.Status.MarkDeadLetterSinkResolvedSucceeded()
+	require.NoError(t, r.ReconcileTrigger(ctx, next))
+	active := snapshotHandlerConfig(t, h)
+	require.Equal(t, 0, active.retryConfig.RetryMax)
+	require.Equal(t, sink, active.deadLetterSink.URL)
+}
+
+func TestTriggerWaitsForCurrentSinkBeforeSubscribing(t *testing.T) {
+	ctx := logCtx()
+	brokers := newFakeBrokerLister()
+	brokers.addBroker(newReadyTestBroker(testNamespace, testBrokerName, constants.BrokerClassName))
+	trigger := newTestTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "http://subscriber.example.com")
+	trigger.Generation = 2
+	trigger.Status.ObservedGeneration = 1
+	trigger.Status.InitializeConditions()
+	trigger.Status.MarkSubscriberResolvedSucceeded()
+	trigger.Status.MarkDeadLetterSinkResolvedSucceeded()
+	trigger.Status.DeadLetterSinkURI = apis.HTTP("previous.example.com")
+	sink := apis.HTTP("current.example.com")
+	trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{DeadLetterSink: &duckv1.Destination{URI: sink}}
+	manager := withLifecycleState(&ConsumerManager{ctx: ctx, logger: logging.FromContext(ctx),
+		js: &fakeJetStream{consumerInfoErr: nats.ErrConsumerNotFound}})
+	r := NewFilterReconciler(ctx, nil, brokers, manager)
+	require.NoError(t, r.ReconcileTrigger(ctx, trigger))
+	require.False(t, manager.HasSubscription(string(trigger.UID)))
+	trigger.Status.ObservedGeneration = trigger.Generation
+	trigger.Status.DeadLetterSinkURI = sink
+	require.ErrorContains(t, r.ReconcileTrigger(ctx, trigger), "not found in stream")
 }

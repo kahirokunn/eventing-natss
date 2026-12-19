@@ -381,6 +381,25 @@ func (m *ConsumerManager) SubscribeTrigger(
 	m.mu.RLock()
 	existing := m.subscriptions[triggerUID]
 	m.mu.RUnlock()
+	// A Trigger's spec can arrive before its resolved destination. Keep the
+	// previous delivery policy together until the controller resolves the
+	// new sink, but still apply independent routing and fetch changes.
+	if delivery := trigger.Spec.Delivery; delivery != nil && delivery.DeadLetterSink != nil &&
+		(trigger.Status.ObservedGeneration != trigger.Generation || deadLetterSink == nil ||
+			!trigger.Status.GetCondition(eventingv1.TriggerConditionSubscriberResolved).IsTrue() ||
+			!trigger.Status.GetCondition(eventingv1.TriggerConditionDeadLetterSinkResolved).IsTrue()) {
+		if existing == nil {
+			// The Trigger status update will enqueue the subscription.
+			logger.Debugw("waiting for the Trigger dead letter sink to resolve")
+			return nil
+		}
+		existing.handler.configMu.RLock()
+		active := existing.handler.config
+		existing.handler.configMu.RUnlock()
+		deadLetterSink = active.deadLetterSink
+		retryConfig = active.retryConfig
+		noRetryConfig = active.noRetryConfig
+	}
 	if existing != nil {
 		existing.handler.Update(trigger, subscriber, brokerIngressURL, deadLetterSink, retryConfig, noRetryConfig)
 

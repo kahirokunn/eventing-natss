@@ -30,6 +30,7 @@ import (
 
 	"knative.dev/pkg/apis"
 	duckv1 "knative.dev/pkg/apis/duck/v1"
+	"knative.dev/pkg/logging"
 
 	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
 	natsTesting "knative.dev/eventing-natss/pkg/channel/jetstream/dispatcher/testing"
@@ -159,7 +160,14 @@ func TestDeliveryTimeout_ExtendsAckWaitForReply(t *testing.T) {
 	}))
 	t.Cleanup(ingress.Close)
 	_, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, ingress.URL, "",
-		&kncloudevents.RetryConfig{RetryMax: 2}, 2*time.Second, 1500*time.Millisecond)
+		&kncloudevents.RetryConfig{RetryMax: 2}, 2*time.Second, brokerutils.ConsumerAckWait(2*time.Second))
+	// Shorten the lease after subscription to exercise the immediate extension
+	// before a reply, independently of the subscription's configuration check.
+	info, err := js.ConsumerInfo(stream, consumer)
+	require.NoError(t, err)
+	info.Config.AckWait = 1500 * time.Millisecond
+	_, err = js.UpdateConsumer(stream, &info.Config)
+	require.NoError(t, err)
 	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "reply-original")
 	waitTimeoutMessageSettled(t, js, stream, consumer)
 	require.Equal(t, "reply-event", receiveWithin(t, replies, "reply did not reach ingress"))
@@ -260,7 +268,10 @@ func TestDeadLetterKeepsMessagePendingUntilShutdown(t *testing.T) {
 
 	ctx, shutdown := context.WithCancel(logCtx())
 	defer shutdown()
-	delivery, stop := deadLetterContext(ctx, msgs[0], ackWait)
+	// Scale the progress interval with this test's shortened AckWait.
+	pending := newPendingDelivery(msgs[0], logging.FromContext(ctx), ackWait/2)
+	defer pending.stopProgress()
+	delivery, stop := deadLetterContext(ctx, ackWait)
 	defer stop()
 	_, err = sub.Fetch(1, nats.MaxWait(2*ackWait))
 	require.ErrorIs(t, err, nats.ErrTimeout)
@@ -268,6 +279,7 @@ func TestDeadLetterKeepsMessagePendingUntilShutdown(t *testing.T) {
 
 	shutdown()
 	receiveWithin(t, delivery.Done(), "dead letter delivery did not stop after shutdown")
+	pending.stopProgress()
 	redelivered, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
 	require.NoError(t, err)
 	require.Equal(t, msgs[0].Data, redelivered[0].Data)

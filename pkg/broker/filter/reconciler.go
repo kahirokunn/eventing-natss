@@ -129,7 +129,7 @@ func (r *FilterReconciler) deleteTrackedTrigger(key string) error {
 
 // ReconcileTrigger reconciles a trigger to ensure the filter has a subscription
 func (r *FilterReconciler) ReconcileTrigger(ctx context.Context, trigger *eventingv1.Trigger) error {
-	if r.brokerScope != nil && !r.brokerScope.owns(trigger) {
+	if trigger.DeletionTimestamp != nil || (r.brokerScope != nil && !r.brokerScope.owns(trigger)) {
 		return r.DeleteTrigger(string(trigger.UID))
 	}
 	logger := r.logger.With(
@@ -174,20 +174,24 @@ func (r *FilterReconciler) ReconcileTrigger(ctx context.Context, trigger *eventi
 		brokerIngressURL = &duckv1.Addressable{URL: broker.Status.Address.URL.DeepCopy()}
 	}
 
-	// Get dead letter sink if configured. Carry the CA certs and OIDC audience
-	// resolved into the trigger status so delivery to a TLS/OIDC-protected sink
-	// works, not just the URL.
+	// The Broker watch can fire before the Trigger controller copies the
+	// resolved sink to Trigger status. Read the policy and sink from the
+	// same resource, including the CA certificates and OIDC audience.
+	delivery := brokerutils.EffectiveDelivery(trigger, broker)
+	sink := trigger.Status.DeliveryStatus
+	if !brokerutils.DeliveryIsSet(trigger.Spec.Delivery) {
+		sink = broker.Status.DeliveryStatus
+	}
 	var deadLetterSink *duckv1.Addressable
-	if trigger.Status.DeadLetterSinkURI != nil {
+	if delivery != nil && delivery.DeadLetterSink != nil && sink.DeadLetterSinkURI != nil {
 		deadLetterSink = &duckv1.Addressable{
-			URL:      trigger.Status.DeadLetterSinkURI.DeepCopy(),
-			CACerts:  trigger.Status.DeadLetterSinkCACerts,
-			Audience: trigger.Status.DeadLetterSinkAudience,
+			URL:      sink.DeadLetterSinkURI.DeepCopy(),
+			CACerts:  sink.DeadLetterSinkCACerts,
+			Audience: sink.DeadLetterSinkAudience,
 		}
 	}
 
 	// Build retry config from the effective delivery spec (trigger overrides broker).
-	delivery := brokerutils.EffectiveDelivery(trigger, broker)
 	var retryConfig *kncloudevents.RetryConfig
 	if delivery != nil {
 		config, err := kncloudevents.RetryConfigFromDeliverySpec(*delivery)

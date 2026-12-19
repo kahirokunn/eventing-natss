@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	corev1 "k8s.io/api/core/v1"
@@ -347,10 +348,11 @@ func TestReconcileTrigger_SkipReasons(t *testing.T) {
 type fakeJetStream struct {
 	nats.JetStreamContext
 	consumerInfoErr error
+	consumerInfo    *nats.ConsumerInfo
 }
 
 func (f *fakeJetStream) ConsumerInfo(stream, name string, opts ...nats.JSOpt) (*nats.ConsumerInfo, error) {
-	return nil, f.consumerInfoErr
+	return f.consumerInfo, f.consumerInfoErr
 }
 
 func int32Ptr(v int32) *int32 { return &v }
@@ -429,11 +431,16 @@ func TestReconcileTrigger_FullPath(t *testing.T) {
 			if tc.deadLetterURI != "" {
 				u, _ := apis.ParseURL(tc.deadLetterURI)
 				trigger.Status.DeadLetterSinkURI = u
+				trigger.Status.PropagateBrokerCondition(broker.Status.GetTopLevelCondition())
+				trigger.Status.MarkSubscriberResolvedSucceeded()
+				trigger.Status.MarkDeadLetterSinkResolvedSucceeded()
+				trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{DeadLetterSink: &duckv1.Destination{URI: u}}
 			}
 			if tc.deliveryRetry != nil {
-				trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{
-					Retry: tc.deliveryRetry,
+				if trigger.Spec.Delivery == nil {
+					trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{}
 				}
+				trigger.Spec.Delivery.Retry = tc.deliveryRetry
 			}
 
 			brokerLister := newFakeBrokerLister()
@@ -479,7 +486,11 @@ func TestReconcileTrigger_ExistingSubscription(t *testing.T) {
 		Attributes: map[string]string{"type": "test.type"},
 	}
 	newDLSURL, _ := apis.ParseURL("http://new-dls.example.com")
+	trigger.Spec.Delivery = &eventingduckv1.DeliverySpec{DeadLetterSink: &duckv1.Destination{URI: newDLSURL}}
 	trigger.Status.DeadLetterSinkURI = newDLSURL
+	trigger.Status.PropagateBrokerCondition(broker.Status.GetTopLevelCondition())
+	trigger.Status.MarkSubscriberResolvedSucceeded()
+	trigger.Status.MarkDeadLetterSinkResolvedSucceeded()
 	triggerUID := string(trigger.UID)
 
 	brokerLister := newFakeBrokerLister()
@@ -491,7 +502,7 @@ func TestReconcileTrigger_ExistingSubscription(t *testing.T) {
 	cm := withLifecycleState(&ConsumerManager{
 		logger: logging.FromContext(ctx),
 		ctx:    ctx,
-		js:     &fakeJetStream{consumerInfoErr: fmt.Errorf("should not be called")},
+		js:     &fakeJetStream{consumerInfo: &nats.ConsumerInfo{Config: nats.ConsumerConfig{AckWait: 40 * time.Second}}},
 		subscriptions: map[string]*TriggerSubscription{
 			triggerUID: {
 				trigger: trigger,

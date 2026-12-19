@@ -840,6 +840,7 @@ func TestRuntimeShutdownDuringTriggerUpdate(t *testing.T) {
 			manager := withLifecycleState(&ConsumerManager{
 				logger: logging.FromContext(ctx),
 				ctx:    ctx,
+				js:     &fakeJetStream{consumerInfo: &nats.ConsumerInfo{Config: nats.ConsumerConfig{AckWait: 40 * time.Second}}},
 				// The manager's run context parents every dispatch context.
 				cancel:                cancelDispatch,
 				fetchBatchSize:        1,
@@ -849,7 +850,7 @@ func TestRuntimeShutdownDuringTriggerUpdate(t *testing.T) {
 			})
 			updateResult := make(chan error, 1)
 			go func() {
-				updateResult <- manager.SubscribeTrigger(trigger, nil, handler.config.subscriber, nil, nil, nil, nil)
+				updateResult <- manager.SubscribeTrigger(trigger, makeTestBrokerForNats("default", "broker"), handler.config.subscriber, nil, nil, nil, nil)
 			}()
 			if blocked == "fetch restart" {
 				receiveWithin(t, fetchCtx.Done(), "timed out waiting for fetch restart cancellation")

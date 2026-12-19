@@ -240,7 +240,11 @@ func (r *Reconciler) FinalizeKind(ctx context.Context, nc *v1alpha1.NatsJetStrea
 	logger.Debugw("FinalizeKind for channel", zap.String("channel", nc.Name))
 
 	defer func() {
-		if err2 := r.js.DeleteStream(r.streamNameFunc(nc)); err2 != nil {
+		if errors.Is(err, ErrConsumerClosed) {
+			// The next leader will finalize the channel with its consumers.
+			return
+		}
+		if err2 := r.js.DeleteStream(r.streamNameFunc(nc)); err2 != nil && !errors.Is(err2, nats.ErrStreamNotFound) {
 			if err == nil {
 				err = err2
 			} else {

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	nethttp "net/http"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
@@ -64,6 +65,10 @@ type Dispatcher struct {
 	// hostToChannelMap represents a map[string]eventingchannels.ChannelReference
 	hostToChannelMap sync.Map
 
+	stopping         chan struct{}
+	deliveries       context.Context
+	cancelDeliveries context.CancelCauseFunc
+
 	consumerUpdateLock sync.Mutex
 	channelSubscribers map[types.NamespacedName]sets.Set[string]
 	consumers          map[types.UID]Consumer
@@ -73,7 +78,9 @@ func NewDispatcher(ctx context.Context, args NatsDispatcherArgs) (*Dispatcher, e
 	logger := logging.FromContext(ctx)
 
 	oidcTokenProvider := auth.NewOIDCTokenProvider(ctx)
+	deliveries, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	d := &Dispatcher{
+		stopping: make(chan struct{}), deliveries: deliveries, cancelDeliveries: cancel,
 		dispatcher: kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, oidcTokenProvider),
 
 		js: args.JetStream,
@@ -92,6 +99,7 @@ func NewDispatcher(ctx context.Context, args NatsDispatcherArgs) (*Dispatcher, e
 		eventingchannels.ResolveChannelFromHostHeader(d.getChannelReferenceFromHost),
 	)
 	if err != nil {
+		cancel(err)
 		logger.Error("failed to create message receiver")
 		return nil, err
 	}
@@ -106,7 +114,11 @@ func (d *Dispatcher) Start(ctx context.Context) error {
 		return fmt.Errorf("message receiver not set")
 	}
 
-	return d.receiver.Start(ctx)
+	// EventReceiver.Start uses the 45-second default quiet period, which
+	// exceeds the dispatcher shutdown budget. Use the same HTTP handler
+	// with a shorter quiet period so active publishes can finish.
+	receiver := kncloudevents.NewHTTPEventReceiver(8080, kncloudevents.WithDrainQuietPeriod(5*time.Second))
+	return receiver.StartListen(ctx, d.receiver)
 }
 
 // RegisterChannelHost registers the NatsDispatcher to accept HTTP events matching the specified HostName
@@ -130,6 +142,26 @@ func (d *Dispatcher) RegisterChannelHost(config ChannelConfig) error {
 	return nil
 }
 
+// stopConsumers drains the local bindings without deleting durable consumers.
+func (d *Dispatcher) stopConsumers() {
+	close(d.stopping)
+	d.consumerUpdateLock.Lock()
+	consumers := d.consumers
+	d.consumerUpdateLock.Unlock()
+
+	var wg sync.WaitGroup
+	for _, consumer := range consumers {
+		wg.Go(func() {
+			if push, ok := consumer.(*PushConsumer); ok {
+				push.drain()
+			} else if err := consumer.Close(); err != nil {
+				logging.FromContext(d.deliveries).Warnw("failed to close consumer", zap.Error(err))
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfig, isLeader bool) error {
 	logger := logging.FromContext(ctx).With(zap.Bool("is_leader", isLeader))
 	channelNamespacedName := types.NamespacedName{
@@ -139,6 +171,11 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 
 	d.consumerUpdateLock.Lock()
 	defer d.consumerUpdateLock.Unlock()
+	select {
+	case <-d.stopping:
+		return ErrConsumerClosed
+	default:
+	}
 
 	currentSubs, ok := d.channelSubscribers[channelNamespacedName]
 	if !ok {
@@ -153,6 +190,11 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	nextSubs := sets.New[string]()
 	var subErrs commonerr.SubscriberErrors
 	for _, sub := range config.Subscriptions {
+		select {
+		case <-d.stopping:
+			return ErrConsumerClosed
+		default:
+		}
 
 		uid := string(sub.UID)
 		subLogger := logger.With(zap.String("sub_uid", uid))
@@ -273,6 +315,9 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			ctx:              ctx,
 			natsConsumerInfo: info,
 		}
+		if d.deliveries != nil {
+			pushConsumer.ctx = d.deliveries
+		}
 		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
 			nats.Bind(info.Stream, info.Name), nats.ManualAck())
 		if err != nil {
@@ -308,7 +353,10 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			logger.Errorw("failed to create pull consumer", zap.Error(err))
 			return SubscriberStatusTypeError, err
 		}
-		err = consumer.(*PullConsumer).Start()
+		pull := consumer.(*PullConsumer)
+		pull.stopping = d.stopping
+		pull.deliveries = d.deliveries
+		err = pull.Start()
 		if err != nil {
 			logger.Errorw("failed to start pull consumer", zap.Error(err))
 			return SubscriberStatusTypeError, err

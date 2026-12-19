@@ -61,8 +61,10 @@ type PushConsumer struct {
 	logger *zap.SugaredLogger
 	ctx    context.Context
 
-	mu     sync.Mutex
-	closed bool
+	inflight sync.WaitGroup
+	drained  bool
+	mu       sync.Mutex
+	closed   bool
 }
 
 func (c *PushConsumer) ConsumerType() ConsumerType {
@@ -85,17 +87,38 @@ func (c *PushConsumer) Close() error {
 
 	c.closed = true
 
-	// TODO: should we wait for messages to finish and c.jsSub.IsValid() to return false?
 	return c.jsSub.Drain()
 }
 
+func (c *PushConsumer) drain() {
+	closed := c.jsSub.StatusChanged(nats.SubscriptionClosed)
+	if err := c.jsSub.Drain(); err != nil {
+		c.logger.Warnw("failed to drain push consumer", zap.Error(err))
+	} else {
+		select {
+		case <-closed:
+		case <-c.ctx.Done():
+		}
+	}
+	// NATS waits for callbacks, but each callback also starts a delivery.
+	c.mu.Lock()
+	c.drained = true
+	c.mu.Unlock()
+	c.inflight.Wait()
+}
+
 func (c *PushConsumer) MsgHandler(msg *nats.Msg) {
-	go func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.drained {
+		return
+	}
+	c.inflight.Go(func() {
 		logger := c.logger.With(zap.String("msg_id", msg.Header.Get(nats.MsgIdHdr)))
 		ctx := logging.WithLogger(c.ctx, logger)
 
 		c.doHandle(ctx, msg)
-	}()
+	})
 }
 
 // doHandle forwards the received event to the subscriber, the return has three outcomes:

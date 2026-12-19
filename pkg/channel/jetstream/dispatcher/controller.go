@@ -18,6 +18,8 @@ package dispatcher
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	"github.com/kelseyhightower/envconfig"
 	"go.uber.org/zap"
@@ -48,7 +50,27 @@ const (
 	finalizerName = controllerAgentName
 )
 
+// Runtime lets main wait for deliveries started outside the controller workers.
+type Runtime struct {
+	mu       sync.Mutex
+	shutdown func()
+}
+
+// Shutdown can race controller initialization if a signal arrives at startup.
+func (r *Runtime) Shutdown() {
+	r.mu.Lock()
+	shutdown := r.shutdown
+	r.mu.Unlock()
+	if shutdown != nil {
+		shutdown()
+	}
+}
+
 func NewController(ctx context.Context, cmw configmap.Watcher) *controller.Impl {
+	return new(Runtime).NewController(ctx, cmw)
+}
+
+func (runtime *Runtime) NewController(ctx context.Context, cmw configmap.Watcher) *controller.Impl {
 	logger := logging.FromContext(ctx)
 
 	env := &envConfig{}
@@ -115,9 +137,38 @@ func NewController(ctx context.Context, cmw configmap.Watcher) *controller.Impl 
 		Handler:    controller.HandleAll(impl.Enqueue),
 	})
 
+	receiverCtx, stopReceiver := context.WithCancel(ctx)
+	receiverDone := make(chan struct{})
+	shutdown := sync.OnceFunc(func() {
+		stopReceiver()
+		// Bound delivery shutdown within the default Pod grace period.
+		drain, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			dispatcher.stopConsumers()
+			<-receiverDone
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-drain.Done():
+			logger.Warn("timed out waiting for channel dispatcher shutdown")
+		}
+		dispatcher.cancelDeliveries(drain.Err())
+		// The reconnect handler treats an unexpected close as fatal.
+		conn.SetClosedHandler(nil)
+		conn.Close()
+	})
+	runtime.mu.Lock()
+	runtime.shutdown = shutdown
+	runtime.mu.Unlock()
+	context.AfterFunc(ctx, shutdown)
+
 	logger.Info("starting dispatcher")
 	go func() {
-		if err := dispatcher.Start(ctx); err != nil {
+		defer close(receiverDone)
+		if err := dispatcher.Start(receiverCtx); err != nil {
 			logger.Errorw("dispatcher execution failed", zap.Error(err))
 		}
 	}()

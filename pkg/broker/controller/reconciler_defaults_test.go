@@ -72,7 +72,12 @@ func serverDefaultedDeployment(d *appsv1.Deployment) *appsv1.Deployment {
 		c := &pod.Containers[i]
 		c.TerminationMessagePath = corev1.TerminationMessagePathDefault
 		c.TerminationMessagePolicy = corev1.TerminationMessageReadFile
-		c.ImagePullPolicy = corev1.PullIfNotPresent
+		if c.ImagePullPolicy == "" {
+			c.ImagePullPolicy = corev1.PullIfNotPresent
+			if strings.HasSuffix(c.Image, ":latest") {
+				c.ImagePullPolicy = corev1.PullAlways
+			}
+		}
 		for _, p := range []*corev1.Probe{c.LivenessProbe, c.ReadinessProbe} {
 			if p == nil {
 				continue

@@ -176,6 +176,7 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 		logger.Errorw("failed to forward message to downstream subscriber",
 			zap.Error(err),
 			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
+		return
 	}
 
 	logger.Debug("message forwarded to downstream subscriber")

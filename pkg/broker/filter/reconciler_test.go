@@ -373,6 +373,7 @@ func TestReconcileTrigger_FullPath(t *testing.T) {
 		brokerAddr      bool
 		deadLetterURI   string
 		deliveryRetry   *int32
+		streamName      string
 		jsErr           error
 		wantErrContains string
 	}{
@@ -412,6 +413,11 @@ func TestReconcileTrigger_FullPath(t *testing.T) {
 			jsErr:           nats.ErrConsumerNotFound,
 			wantErrContains: "not found",
 		},
+		{
+			name:            "another broker stream is rejected",
+			streamName:      "KN_BROKER_OTHER",
+			wantErrContains: "does not match filter stream",
+		},
 	}
 
 	for _, tc := range tests {
@@ -440,9 +446,10 @@ func TestReconcileTrigger_FullPath(t *testing.T) {
 			brokerLister.addBroker(broker)
 
 			cm := withLifecycleState(&ConsumerManager{
-				logger: logging.FromContext(ctx),
-				ctx:    ctx,
-				js:     &fakeJetStream{consumerInfoErr: tc.jsErr},
+				logger:     logging.FromContext(ctx),
+				ctx:        ctx,
+				js:         &fakeJetStream{consumerInfoErr: tc.jsErr},
+				streamName: tc.streamName,
 			})
 
 			r := &FilterReconciler{

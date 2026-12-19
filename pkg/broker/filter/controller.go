@@ -39,6 +39,7 @@ import (
 )
 
 type envConfig struct {
+	StreamName     string        `envconfig:"STREAM_NAME" required:"true"`
 	PodName        string        `envconfig:"POD_NAME" required:"true"`
 	ContainerName  string        `envconfig:"CONTAINER_NAME" required:"true"`
 	NatsURL        string        `envconfig:"NATS_URL"`
@@ -82,6 +83,7 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 		FetchBatchSize: env.FetchBatchSize,
 		FetchTimeout:   env.FetchTimeout,
 		MaxConcurrency: env.MaxConcurrency,
+		StreamName:     env.StreamName,
 	}
 	consumerManager := NewConsumerManager(ctx, natsConn, js, consumerConfig)
 	r.Attach(consumerManager, natsConn)
@@ -135,7 +137,7 @@ func connectFilterNATS(ctx context.Context, env *envConfig) (*nats.Conn, error) 
 		return nil, err
 	}
 	// Resolve every credential reference in the system namespace. The filter's
-	// informer scope may be its Broker namespace and must not affect Secret lookup.
+	// informer scope is its Broker namespace and must not affect Secret lookup.
 	return commonnats.NewNatsConnWithSecrets(ctx, config,
 		kubeclient.Get(ctx).CoreV1().Secrets(system.Namespace()), filterNATSOptions(ctx, config)...)
 }

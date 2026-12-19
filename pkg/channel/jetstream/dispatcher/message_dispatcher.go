@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/trace"
 
 	"knative.dev/pkg/apis"
 
@@ -65,6 +66,16 @@ func WithReply(reply *duckv1.Addressable) SendOption {
 	}
 }
 
+// A pull subscriber's AckWait guard ends at acknowledgement. Reply forwarding
+// and its dead letter requests still belong to the consumer lifetime.
+func withPullReply(parent context.Context, reply *duckv1.Addressable) SendOption {
+	return func(sc *senderConfig) error {
+		sc.reply = reply
+		sc.replyParent = parent
+		return nil
+	}
+}
+
 func WithDeadLetterSink(dls *duckv1.Addressable) SendOption {
 	return func(sc *senderConfig) error {
 		sc.deadLetterSink = dls
@@ -98,6 +109,7 @@ func WithTransformers(transformers ...binding.Transformer) SendOption {
 }
 
 type senderConfig struct {
+	replyParent        context.Context
 	reply              *duckv1.Addressable
 	deadLetterSink     *duckv1.Addressable
 	additionalHeaders  http.Header
@@ -223,14 +235,36 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		return dispatchExecutionInfo, nil
 	}
 
-	// send reply
+	replyRetry := config.retryConfig
+	if config.replyParent != nil {
+		retry := kncloudevents.NoRetries()
+		if replyRetry != nil {
+			retry = *replyRetry
+		}
+		if retry.RequestTimeout <= 0 {
+			retry.RequestTimeout = ackWait
+		}
+		replyRetry = &retry
+		// A missing ACK confirmation does not mean JetStream will redeliver.
+		// Preserve reply forwarding and bound each stage, including backoff.
+		parent := trace.ContextWithSpan(config.replyParent, trace.SpanFromContext(ctx))
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, ackWait)
+		defer cancel()
+	}
 
-	ctx, responseResponseMessage, dispatchExecutionInfo, err := executeRequest(dispatcher, ctx, *config.reply, responseMessage, responseAdditionalHeaders, config.retryConfig, config.oidcServiceAccount, config.transformers)
+	ctx, responseResponseMessage, dispatchExecutionInfo, err := executeRequest(dispatcher, ctx, *config.reply, responseMessage, responseAdditionalHeaders, replyRetry, config.oidcServiceAccount, config.transformers)
 	if err != nil {
 		// If DeadLetter is configured, then send original message with knative error extensions
 		if config.deadLetterSink != nil {
+			if config.replyParent != nil {
+				parent := trace.ContextWithSpan(config.replyParent, trace.SpanFromContext(ctx))
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(parent, ackWait)
+				defer cancel()
+			}
 			dispatchTransformers := dispatchExecutionInfoTransformers(config.reply.URL, dispatchExecutionInfo)
-			_, deadLetterResponse, dispatchExecutionInfo, deadLetterErr := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, responseAdditionalHeaders, config.retryConfig, config.oidcServiceAccount, append(config.transformers, dispatchTransformers))
+			_, deadLetterResponse, dispatchExecutionInfo, deadLetterErr := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, responseAdditionalHeaders, replyRetry, config.oidcServiceAccount, append(config.transformers, dispatchTransformers))
 			if deadLetterErr != nil {
 				return dispatchExecutionInfo, fmt.Errorf("failed to forward reply to %s (%v) and failed to send it to the dead letter sink %s (%v)", config.reply.URL, err, config.deadLetterSink.URL, deadLetterErr)
 			}

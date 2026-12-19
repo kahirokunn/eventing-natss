@@ -190,8 +190,9 @@ delays calculated by the Broker filter are `1s`, `2s`, `4s`, `4s`, `4s`, and
 
 For a 429 or 503 response, the Broker uses the larger of the normal backoff and
 the capped `Retry-After` value. These fields limit the delay requested from
-JetStream; scheduling and processing load can cause the next delivery to occur
-later.
+JetStream. Scheduling and processing load can delay delivery.
+[Changing the delivery timeout during backoff](#changing-a-timeout-during-retry-backoff)
+can also shorten or extend the delay, including one based on `Retry-After`.
 
 Cluster operators must enable both experimental fields in the Knative Eventing
 `config-features` ConfigMap before Trigger or Broker owners use this example:
@@ -495,6 +496,20 @@ After all retries are exhausted, if a dead letter sink is configured, the event 
 1. Increase `CONSUMER_FETCH_BATCH_SIZE` (or the trigger annotation) to fetch more messages per round-trip
 2. Increase `CONSUMER_MAX_CONCURRENCY` (or the trigger annotation) to allow more concurrent dispatches
 3. Check NATS server health and connection
+
+### Changing a timeout during retry backoff
+
+Changing a Trigger's delivery timeout also changes the consumer's `AckWait`. The same applies when the Trigger inherits a changed Broker timeout. JetStream uses the current `AckWait` to calculate when to redeliver a message that the filter already rejected with a delay. This applies to changes within the same delivery policy. Setting delivery on a Trigger replaces the entire Broker delivery policy, including retry, backoff and the dead letter sink.
+
+The retry becomes eligible after the requested delay plus the change in timeout. If that time has already passed, the retry becomes eligible as soon as the change takes effect. The table shows a 3-second delay measured with NATS Server 2.10.26 and 2.11.6.
+
+| Delivery timeout | Consumer `AckWait` | Time until eligible |
+| --- | --- | --- |
+| 30 s → 28 s | 40 s → 38 s | 1 s |
+| 30 s unchanged | 40 s unchanged | 3 s |
+| 30 s → 32 s | 40 s → 42 s | 5 s |
+
+These times assume the change takes effect within the first second. The subscriber receives the retry when a filter has a free slot and pulls the message.
 
 ### Duplicate message delivery
 

@@ -134,6 +134,12 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		}
 	}()
 
+	// A reply-only Subscription forwards the original event to the reply
+	// address. A response from that address has no further destination.
+	if destination.URL == nil && config.reply != nil {
+		destination = *config.reply
+		config.reply = nil
+	}
 	if destination.URL == nil {
 		return dispatchExecutionInfo, fmt.Errorf("can not dispatch message to nil destination.URL")
 	}

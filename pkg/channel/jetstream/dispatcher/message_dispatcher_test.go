@@ -109,6 +109,33 @@ func TestDispatchMessage(t *testing.T) {
 		lastReceiver              string
 		delivery                  *v1.DeliverySpec
 	}{
+		"reply only receives the original event once": {
+			sendToReply: true,
+			body:        "original",
+			expectedReplyRequest: &requestValidation{
+				Headers: http.Header{
+					"prefer":         {"reply"},
+					"traceparent":    {"ignored-value-header"},
+					"ce-id":          {"ignored-value-header"},
+					"ce-time":        {"ignored-value-header"},
+					"ce-source":      {testCeSource},
+					"ce-type":        {testCeType},
+					"ce-specversion": {cloudevents.VersionV1},
+				},
+				Body: `"original"`,
+			},
+			fakeReplyResponse: &http.Response{
+				StatusCode: http.StatusAccepted,
+				Header: http.Header{
+					"ce-id":          {"response"},
+					"ce-source":      {testCeSource},
+					"ce-type":        {testCeType},
+					"ce-specversion": {cloudevents.VersionV1},
+				},
+				Body: io.NopCloser(strings.NewReader("response")),
+			},
+			lastReceiver: "reply",
+		},
 		"destination - only": {
 			sendToDestination: true,
 			header: map[string][]string{
@@ -515,13 +542,15 @@ func TestDispatchMessage(t *testing.T) {
 
 			md := kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, nil)
 
-			getOnlyDomainURL(t, tc.sendToDestination, destServer.URL)
-			getOnlyDomainURL(t, tc.sendToReply, replyServer.URL)
-
-			destinationURL, _ := apis.ParseURL(destServer.URL)
-			destination := duckv1.Addressable{URL: destinationURL}
-			replyURL, _ := apis.ParseURL(replyServer.URL)
-			replyDestination := duckv1.Addressable{URL: replyURL}
+			var destination duckv1.Addressable
+			if tc.sendToDestination {
+				destination.URL, _ = apis.ParseURL(destServer.URL)
+			}
+			var replyDestination *duckv1.Addressable
+			if tc.sendToReply {
+				replyURL, _ := apis.ParseURL(replyServer.URL)
+				replyDestination = &duckv1.Addressable{URL: replyURL}
+			}
 
 			// We need to do message -> event -> message to emulate the same transformers the event receiver would do
 			message := binding.ToMessage(&event)
@@ -576,7 +605,7 @@ func TestDispatchMessage(t *testing.T) {
 				destination,
 				ackWait,
 				msg,
-				WithReply(&replyDestination),
+				WithReply(replyDestination),
 				WithDeadLetterSink(deadLetterSinkDestination),
 				WithRetryConfig(&retryConfig),
 				WithTransformers(&te),

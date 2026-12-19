@@ -445,11 +445,41 @@ func TestSubscriberBackoffStopsAfterReconnect(t *testing.T) {
 		return cm.conn.IsConnected() && cm.conn.Stats().Reconnects > 0
 	}, 3*time.Second, time.Millisecond)
 	require.Eventually(t, func() bool {
-		return len(cm.subscriptions["timeout-trigger"].sem) == 0
+		return cm.subscriptions["timeout-trigger"].activeDispatches.Load() == 0
 	}, 3*time.Second, 10*time.Millisecond)
 	require.Len(t, attempts, 1)
 	info, err := js.ConsumerInfo(stream, consumer)
 	require.NoError(t, err)
 	require.Equal(t, 1, info.NumAckPending)
 	require.Zero(t, info.AckFloor.Stream)
+}
+
+func TestConcurrencyChangeCountsEventsInBackoff(t *testing.T) {
+	attempts := make(chan string, 6)
+	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts <- r.Header.Get("Ce-Id")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(subscriber.Close)
+	started := make(chan struct{}, 2)
+	retry := &kncloudevents.RetryConfig{RetryMax: 1, Backoff: func(int, *http.Response) time.Duration {
+		started <- struct{}{}
+		return time.Second
+	}}
+	cm, js, _, _ := subscribeTimeoutTest(t, subscriber.URL, "", "", retry,
+		time.Second, brokerutils.ConsumerAckWait(0))
+	subject := brokerutils.BrokerPublishSubjectName("default", "timeout-broker")
+	publishStructuredCE(t, js, subject, "first")
+	receiveWithin(t, started, "first request did not enter backoff")
+	require.Equal(t, "first", <-attempts)
+
+	trigger := makeTriggerWithUID("default", "timeout-trigger", "timeout-broker", "timeout-trigger")
+	trigger.Annotations = map[string]string{TriggerMaxConcurrencyAnnotation: "1"}
+	url, err := apis.ParseURL(subscriber.URL)
+	require.NoError(t, err)
+	require.NoError(t, cm.SubscribeTrigger(trigger, makeTestBrokerForNats("default", "timeout-broker"),
+		duckv1.Addressable{URL: url}, nil, nil, nil, nil))
+	publishStructuredCE(t, js, subject, "second")
+	require.Equal(t, "first", receiveWithin(t, attempts, "retry did not finish"))
+	require.Equal(t, "second", receiveWithin(t, attempts, "next event stayed blocked after retry"))
 }

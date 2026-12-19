@@ -418,7 +418,7 @@ spec:
 
 ### Backpressure and Concurrency Model
 
-The filter fetches only as many events as the Trigger has free `max-concurrency` slots. Each event holds a slot through HTTP retries, backoff, and dead letter delivery. When all slots are busy, new events wait in JetStream without starting their `AckWait` timers. Each Trigger has its own slots.
+The filter fetches only as many events as the Trigger has free `max-concurrency` slots. Each event holds a slot through HTTP retries, backoff, and dead letter delivery. When all slots are busy, new events wait in JetStream without starting their `AckWait` timers. If you lower `max-concurrency`, the filter waits for active deliveries to fall below the new limit before fetching more events.
 
 Each request to a subscriber or dead letter sink uses `spec.delivery.timeout`, or 30 seconds when unset. The consumer's `AckWait` is the request timeout plus 10 seconds. For example, a 30-second timeout gives the consumer a 40-second `AckWait`.
 
@@ -437,7 +437,7 @@ If shutdown or unsubscription interrupts subscriber backoff, the filter returns 
 | Slow Subscriber    | 5–10       | 200ms         | 2–5             | Rate-limited or expensive downstream |
 | Balanced (default) | 10         | 200ms         | 20              | General purpose                      |
 
-The fetch loop caps each pull request to the number of free semaphore slots, so a batch is never larger than the available dispatch capacity. This means `max-concurrency` and `fetch-batch-size` can be tuned independently — there is no requirement for one to be larger than the other.
+The fetch loop caps each pull request to the number of free dispatch slots, so a batch is never larger than the available dispatch capacity. This means `max-concurrency` and `fetch-batch-size` can be tuned independently — there is no requirement for one to be larger than the other.
 
 ## Architecture
 

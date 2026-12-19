@@ -426,7 +426,7 @@ func TestClose_WithActiveSubscriptions(t *testing.T) {
 	}
 }
 
-// TestFetchLoop_DynamicBatchSize verifies that the fetch loop respects semaphore capacity.
+// TestFetchLoop_DynamicBatchSize verifies that the fetch loop respects the concurrency limit.
 func TestFetchLoop_DynamicBatchSize(t *testing.T) {
 	s := natsTesting.RunBasicJetstreamServer()
 	defer natsTesting.ShutdownJSServerAndRemoveStorage(t, s)
@@ -529,13 +529,12 @@ func TestSubscribeTrigger_RestartOnAnnotationChange(t *testing.T) {
 
 	cm.mu.RLock()
 	first := cm.subscriptions[triggerUID]
-	firstSem := first.sem
 	firstDone := first.done
 	firstDispatchCtx := first.dispatchCtx
 	cm.mu.RUnlock()
 
-	if got, want := cap(firstSem), 4; got != want {
-		t.Fatalf("initial sem cap = %d, want %d", got, want)
+	if got, want := first.maxConcurrency, 4; got != want {
+		t.Fatalf("initial maxConcurrency = %d, want %d", got, want)
 	}
 
 	// Update annotations on the same trigger UID.
@@ -564,12 +563,6 @@ func TestSubscribeTrigger_RestartOnAnnotationChange(t *testing.T) {
 	}
 	if got, want := second.maxConcurrency, 12; got != want {
 		t.Errorf("maxConcurrency = %d, want %d", got, want)
-	}
-	if got, want := cap(second.sem), 12; got != want {
-		t.Errorf("sem cap = %d, want %d (new semaphore should be sized to new max-concurrency)", got, want)
-	}
-	if second.sem == firstSem {
-		t.Errorf("sem channel was reused; expected a fresh channel on restart")
 	}
 	if second.done == firstDone {
 		t.Errorf("done channel was reused; expected a fresh channel on restart")
@@ -623,7 +616,6 @@ func TestSubscribeTrigger_NoRestartWhenAnnotationsUnchanged(t *testing.T) {
 
 	cm.mu.RLock()
 	first := cm.subscriptions[triggerUID]
-	firstSem := first.sem
 	firstDone := first.done
 	cm.mu.RUnlock()
 
@@ -636,9 +628,6 @@ func TestSubscribeTrigger_NoRestartWhenAnnotationsUnchanged(t *testing.T) {
 	second := cm.subscriptions[triggerUID]
 	cm.mu.RUnlock()
 
-	if second.sem != firstSem {
-		t.Errorf("sem was replaced when annotations did not change")
-	}
 	if second.done != firstDone {
 		t.Errorf("done channel was replaced when annotations did not change")
 	}
@@ -768,7 +757,6 @@ func TestSubscribeTrigger_RestartTriggers(t *testing.T) {
 			cm.mu.RLock()
 			before := cm.subscriptions[triggerUID]
 			beforeDone := before.done
-			beforeSem := before.sem
 			cm.mu.RUnlock()
 
 			trigger.Annotations = tc.secondAnn
@@ -779,10 +767,9 @@ func TestSubscribeTrigger_RestartTriggers(t *testing.T) {
 			cm.mu.RLock()
 			after := cm.subscriptions[triggerUID]
 			afterDone := after.done
-			afterSem := after.sem
 			cm.mu.RUnlock()
 
-			restarted := beforeDone != afterDone || beforeSem != afterSem
+			restarted := beforeDone != afterDone
 
 			if restarted != tc.wantRestart {
 				t.Errorf("restart = %v, want %v", restarted, tc.wantRestart)
@@ -893,7 +880,7 @@ func TestObservability_SpanAndMetricsEmitted(t *testing.T) {
 			cm.mu.RLock()
 			defer cm.mu.RUnlock()
 			for _, sub := range cm.subscriptions {
-				obs.Observe(int64(len(sub.sem)), sub.handler.metricAttrs)
+				obs.Observe(sub.activeDispatches.Load(), sub.handler.metricAttrs)
 			}
 			return nil
 		}),

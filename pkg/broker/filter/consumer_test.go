@@ -1140,6 +1140,13 @@ func TestDynamicBatchSizeCapping(t *testing.T) {
 		wantBatchSize  int
 	}{
 		{
+			name:           "old deliveries still exceed the new limit",
+			capacity:       2,
+			occupied:       3,
+			fetchBatchSize: 10,
+			wantBatchSize:  0,
+		},
+		{
 			name:           "all free and batchSize fits within capacity",
 			capacity:       20,
 			occupied:       0,
@@ -1185,20 +1192,10 @@ func TestDynamicBatchSizeCapping(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sem := make(chan struct{}, tt.capacity)
-			for i := 0; i < tt.occupied; i++ {
-				sem <- struct{}{}
-			}
-
-			available := cap(sem) - len(sem)
-			batchSize := tt.fetchBatchSize
-			if available < batchSize {
-				batchSize = available
-			}
-
-			if batchSize != tt.wantBatchSize {
-				t.Errorf("batchSize = %v, want %v (available=%v, fetchBatchSize=%v)",
-					batchSize, tt.wantBatchSize, available, tt.fetchBatchSize)
+			sub := &TriggerSubscription{maxConcurrency: tt.capacity, fetchBatchSize: tt.fetchBatchSize}
+			sub.activeDispatches.Store(int64(tt.occupied))
+			if got := sub.nextBatchSize(); got != tt.wantBatchSize {
+				t.Errorf("nextBatchSize() = %v, want %v", got, tt.wantBatchSize)
 			}
 		})
 	}

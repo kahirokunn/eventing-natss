@@ -273,14 +273,6 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			ctx:              ctx,
 			natsConsumerInfo: info,
 		}
-		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
-			nats.Bind(info.Stream, info.Name), nats.ManualAck())
-		if err != nil {
-			logger.Errorw("failed to create queue subscription for consumer")
-			return SubscriberStatusTypeError, err
-		}
-		pushConsumer.jsSub = jsSub
-
 		mp := otel.GetMeterProvider()
 		tp := otel.GetTracerProvider()
 		pushConsumer.tracer = tp.Tracer(scopeName)
@@ -296,6 +288,15 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			logger.Errorw("failed to set up dispatch duration metric", zap.Error(err))
 			return SubscriberStatusTypeError, err
 		}
+
+		// QueueSubscribe can run the callback for a backlog before it returns.
+		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
+			nats.Bind(info.Stream, info.Name), nats.ManualAck())
+		if err != nil {
+			logger.Errorw("failed to create queue subscription for consumer", zap.Error(err))
+			return SubscriberStatusTypeError, err
+		}
+		pushConsumer.jsSub = jsSub
 		consumer = pushConsumer
 	} else {
 		natsSub, err := d.js.PullSubscribe(".>", info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())

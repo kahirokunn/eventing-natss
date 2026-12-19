@@ -18,10 +18,17 @@ package dispatcher
 import (
 	"context"
 	nethttp "net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
+	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/types"
+	"knative.dev/eventing/pkg/eventingtls"
+	"knative.dev/pkg/apis"
+	duckv1 "knative.dev/pkg/apis/duck/v1"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 
@@ -180,4 +187,55 @@ func createChannelConfig(nc *v1alpha1.NatsJetStreamChannel, subs ...Subscription
 		ConsumerConfigTemplate: nc.Spec.ConsumerConfigTemplate,
 		Subscriptions:          subs,
 	}
+}
+
+// Delay QueueSubscribe's return until the backlog has reached the subscriber.
+// This forces a callback to run before subscribe can finish initialization.
+type backlogJetStream struct {
+	nats.JetStreamContext
+	delivered <-chan string
+	t         *testing.T
+}
+
+func (js backlogJetStream) QueueSubscribe(subject, queue string, cb nats.MsgHandler, opts ...nats.SubOpt) (*nats.Subscription, error) {
+	sub, err := js.JetStreamContext.QueueSubscribe(subject, queue, cb, opts...)
+	if err == nil {
+		select {
+		case id := <-js.delivered:
+			require.Equal(js.t, "backlog", id)
+		case <-time.After(5 * time.Second):
+			js.t.Error("backlog was not dispatched during subscription")
+		}
+	}
+	return sub, err
+}
+
+func TestPushCallbackCanRunBeforeQueueSubscribeReturns(t *testing.T) {
+	s := dispatchertesting.RunBasicJetstreamServer()
+	defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := dispatchertesting.JsClient(t, s)
+	defer conn.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	_, err = js.Publish("orders", []byte(`{"specversion":"1.0","id":"backlog","type":"order","source":"test"}`))
+	require.NoError(t, err)
+	delivered := make(chan string, 1)
+	server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		delivered <- r.Header.Get("Ce-Id")
+		w.WriteHeader(nethttp.StatusAccepted)
+	}))
+	defer server.Close()
+	addr, err := apis.ParseURL(server.URL)
+	require.NoError(t, err)
+	d := &Dispatcher{js: backlogJetStream{js, delivered, t}, dispatcher: kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, nil),
+		consumerNameFunc: utils.ConsumerName, consumerSubjectFunc: utils.ConsumerSubjectName, consumers: make(map[types.UID]Consumer)}
+	cfg := ChannelConfig{StreamName: "ORDERS", ChannelReference: channel.ChannelReference{Name: "orders", Namespace: "default"}}
+	sub := Subscription{UID: "worker", Subscription: fanout.Subscription{Subscriber: duckv1.Addressable{URL: addr}}}
+	_, err = d.subscribe(logging.WithLogger(context.Background(), zap.NewNop().Sugar()), cfg, sub, true)
+	require.NoError(t, err)
+	defer d.consumers[sub.UID].Close() //nolint:errcheck
+	require.Eventually(t, func() bool {
+		info, err := js.ConsumerInfo("ORDERS", utils.ConsumerName("worker"))
+		return err == nil && info.AckFloor.Stream == 1
+	}, time.Second, 10*time.Millisecond)
 }

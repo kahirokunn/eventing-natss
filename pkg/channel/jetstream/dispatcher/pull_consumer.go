@@ -173,8 +173,8 @@ func (c *PullConsumer) Start() error {
 	}
 }
 
-// consumeMessages consumes messages from the batch and forwards them to the queue. The enqueued
-// message includes a context which will cancel after the AckWait duration of the consumer.
+// consumeMessages forwards each delivery with the consumer lifetime. The
+// subscriber, reply and reply failure sink each get their own deadline.
 //
 // This method returns once the MessageBatch has been consumed, or upon a call to Consumer.Close.
 // Returning as a result of Consumer.Close results in an io.EOF error.
@@ -235,9 +235,6 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 	c.subMu.RLock()
 	defer c.subMu.RUnlock()
 
-	ctx, finish := context.WithTimeout(ctx, c.natsConsumerInfo.Config.AckWait)
-	defer finish()
-
 	logger := logging.FromContext(ctx)
 
 	if logger.Desugar().Core().Enabled(zap.DebugLevel) {
@@ -285,14 +282,16 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 
 	te := TypeExtractorTransformer("")
 
+	subscriberCtx, finish := context.WithTimeout(ctx, c.natsConsumerInfo.Config.AckWait)
+	defer finish()
 	dispatchExecutionInfo, err := SendMessage(
 		c.dispatcher,
-		ctx,
+		subscriberCtx,
 		message,
 		c.sub.Subscriber,
 		c.natsConsumerInfo.Config.AckWait,
 		msg,
-		WithReply(c.sub.Reply),
+		withPullReply(ctx, c.sub.Reply),
 		WithDeadLetterSink(c.sub.DeadLetter),
 		WithRetryConfig(c.sub.RetryConfig),
 		WithTransformers(&te),

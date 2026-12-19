@@ -347,6 +347,9 @@ func (c *PullConsumer) Close() error {
 	close(c.closing)
 	<-c.closed
 	c.started = false
+	if c.natsConsumer.IsDraining() || !c.natsConsumer.IsValid() {
+		return nil
+	}
 	return c.natsConsumer.Unsubscribe()
 }
 

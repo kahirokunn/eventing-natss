@@ -61,6 +61,10 @@ func TestReconcilePullConsumersDoesNotWaitForClose(t *testing.T) {
 	require.Len(t, d.consumers, 2)
 	c := d.consumers["worker-a"].(*PullConsumer)
 	reconcile()
+	// Both an active binding and one already drained must close cleanly.
+	drained := d.consumers["worker-b"].(*PullConsumer).natsConsumer
+	require.NoError(t, drained.Drain())
+	require.Eventually(t, func() bool { return !drained.IsValid() }, time.Second, time.Millisecond)
 	config.Subscriptions = nil
 	reconcile()
 	require.Empty(t, d.consumers)

@@ -334,9 +334,9 @@ func (h *TriggerHandler) doHandle(ctx context.Context, msg *nats.Msg) {
 		return
 	}
 
-	logger.Debugw("event dispatched successfully",
-		zap.Int("response_code", dispatchInfo.ResponseCode),
-	)
+	if dispatchInfo.ResponseCode < http.StatusBadRequest {
+		logger.Debugw("subscriber accepted event", zap.Int("response_code", dispatchInfo.ResponseCode))
+	}
 }
 
 // dispatchEvent sends the event to the subscriber and handles ack/nack
@@ -376,6 +376,14 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 
 	// A canceled subscriber request is left pending for redelivery. A request
 	// timeout is a failed try and follows the same path as other failures.
+	// The dispatcher reports an unreadable 2xx body as a synthetic 500
+	// with no error. Only a CloudEvent reply needs the response body.
+	incompleteReply := err == nil && config.brokerIngressURL != nil &&
+		dispatchInfo.ResponseCode == http.StatusInternalServerError &&
+		cehttp.NewMessage(dispatchInfo.ResponseHeader, nil).ReadEncoding() != binding.EncodingUnknown
+	if incompleteReply && ctx.Err() != nil {
+		return dispatchInfo, ctx.Err()
+	}
 	if errors.Is(err, context.Canceled) {
 		return dispatchInfo, err
 	}
@@ -409,23 +417,40 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	case protocol.IsACK(result):
 		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberSuccess, err)
 		span.SetAttributes(attribute.String("nats.result", "ack"))
-		// If the subscriber returned a CloudEvent response, forward it to broker ingress for re-routing.
+		// The subscriber already accepted the original. If forwarding the
+		// reply fails, dead-letter the original without invoking it again.
 		if config.brokerIngressURL != nil {
-			responseEvent, parseErr := responseToEvent(ctx, dispatchInfo)
-			if parseErr != nil {
-				logger.Warnw("failed to parse response event from subscriber", zap.Error(parseErr))
-			} else if responseEvent != nil {
-				replyDispatchInfo, replyErr := h.dispatcher.SendEvent(ctx, *responseEvent, *config.brokerIngressURL,
+			reply, replyErr := responseToEvent(ctx, dispatchInfo)
+			if incompleteReply {
+				replyErr = errors.New("incomplete CloudEvent response body")
+			}
+			if replyErr != nil {
+				logger.Warnw("failed to read CloudEvent reply from subscriber", zap.Error(replyErr))
+			} else if reply != nil {
+				var info *kncloudevents.DispatchInfo
+				info, replyErr = h.dispatcher.SendEvent(ctx, *reply, *config.brokerIngressURL,
 					kncloudevents.WithRetryConfig(&defaultRetry),
 					kncloudevents.WithHeader(responseHeaders),
 					kncloudevents.WithTransformers(&te),
 				)
 				if replyErr != nil {
 					logger.Errorw("failed to send reply to broker ingress",
-						zap.Error(replyErr),
-						zap.Int("response_code", replyDispatchInfo.ResponseCode),
-					)
+						zap.Error(replyErr), zap.Int("response_code", info.ResponseCode))
 				}
+			}
+			if replyErr != nil {
+				span.RecordError(replyErr)
+				span.SetStatus(codes.Error, "CloudEvent reply failed")
+			}
+			if replyErr != nil && config.deadLetterSink != nil {
+				// The ingress retries may have consumed the previous window.
+				if progressErr := msg.InProgress(); progressErr != nil {
+					logger.Warnw("failed to extend AckWait before dead letter delivery", zap.Error(progressErr))
+				}
+				ctx, cancel = settleContext(ctx, config)
+				defer cancel()
+				h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
+				span.SetAttributes(attribute.String("nats.result", "ack_after_dls"))
 			}
 		}
 		if err := msg.Ack(nats.Context(ctx)); err != nil {

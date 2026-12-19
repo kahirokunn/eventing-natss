@@ -478,6 +478,10 @@ When a subscriber returns an error or times out:
 
 After all retries are exhausted, if a dead letter sink is configured, the event is sent there before being acknowledged.
 
+### Failed CloudEvent replies
+
+A subscriber can return a CloudEvent in a successful HTTP response. The filter forwards it to the Broker ingress. If the CloudEvent reply cannot be read or forwarding fails after ingress retries, the filter sends the original event to the configured dead letter sink before acknowledging it. A timeout while reading a reply after successful response headers follows the same path. The filter does not repeat the successful subscriber call to regenerate the reply. Cancellation during the read leaves the original pending. Without a sink, the failure is logged and the original is acknowledged.
+
 ## Troubleshooting
 
 ### Events not being delivered

@@ -56,7 +56,7 @@ func newDispatchCounter(t *testing.T) (metric.Int64Counter, sdkmetric.Reader) {
 	return counter, reader
 }
 
-// Subscriber redeliveries count separately. The dead letter sink counts once,
+// Subscriber HTTP attempts count separately. The dead letter sink counts once,
 // with the final response after any internal retries.
 func TestDispatchAttemptsCounter(t *testing.T) {
 	tests := []struct {
@@ -65,7 +65,7 @@ func TestDispatchAttemptsCounter(t *testing.T) {
 		deadLetterResponses []int
 		want                map[dispatchLabels]int64
 	}{{
-		name:                "subscriber redelivery and dead letter success after retry",
+		name:                "subscriber retry and dead letter success after retry",
 		subscriberResponses: []int{http.StatusServiceUnavailable, http.StatusBadRequest},
 		deadLetterResponses: []int{http.StatusServiceUnavailable, http.StatusAccepted},
 		want: map[dispatchLabels]int64{

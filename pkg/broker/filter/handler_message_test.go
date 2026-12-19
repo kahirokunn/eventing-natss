@@ -152,7 +152,7 @@ func TestTriggerHandlerUpdatePreservesInflightSnapshot(t *testing.T) {
 	oldSubscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		oldRequests <- r.Header.Get("Ce-Id")
 		<-releaseOldSubscriber
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer oldSubscriber.Close()
 	releaseOld := sync.OnceFunc(func() { close(releaseOldSubscriber) })
@@ -166,6 +166,7 @@ func TestTriggerHandlerUpdatePreservesInflightSnapshot(t *testing.T) {
 	defer newSubscriber.Close()
 
 	handler := newTestHandler(t, ctx, oldSubscriber.URL, "")
+	handler.config.retryConfig = &kncloudevents.RetryConfig{RetryMax: 1}
 	defer handler.Cleanup()
 	releaseOldFilter := make(chan struct{})
 	oldFilter := &cleanupTrackingFilter{
@@ -260,6 +261,9 @@ func TestTriggerHandlerUpdatePreservesInflightSnapshot(t *testing.T) {
 
 	releaseOld()
 	receiveWithin(t, dispatchDone, "old dispatch did not finish after subscriber release")
+	require.Equal(t, "old-event", receiveWithin(t, oldRequests, "retry did not use the original subscriber"))
+	require.Empty(t, newRequests)
+	require.Empty(t, oldFilter.filtered, "an HTTP retry must not re-evaluate the filter")
 }
 
 // TestHandleMessage_BadData verifies that a message with structured encoding
@@ -338,13 +342,12 @@ func TestHandleMessage_Dispatch_Success(t *testing.T) {
 	}
 }
 
-// TestHandleMessage_Dispatch_RetriableError verifies that 5xx/404/409/429 responses
-// reach the subscriber and nack is attempted (fails gracefully without a real NATS conn).
 func TestHandleMessage_Dispatch_RetriableError(t *testing.T) {
 	codes := []int{
 		http.StatusInternalServerError,
 		http.StatusServiceUnavailable,
 		http.StatusNotFound,
+		http.StatusRequestTimeout,
 		http.StatusConflict,
 		http.StatusTooManyRequests,
 	}
@@ -353,20 +356,23 @@ func TestHandleMessage_Dispatch_RetriableError(t *testing.T) {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			var count int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				atomic.AddInt64(&count, 1)
-				w.WriteHeader(code)
+				if atomic.AddInt64(&count, 1) == 1 {
+					w.WriteHeader(code)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
 			}))
 			defer srv.Close()
 
 			ctx := logCtx()
 			handler := newTestHandler(t, ctx, srv.URL, "")
+			handler.config.retryConfig = &kncloudevents.RetryConfig{RetryMax: 2}
 
 			msg := makeStructuredCEMsg("test.type", "test/source", "test-id-5xx")
-			// NakWithDelay will fail with ErrMsgNoReply — handler logs and continues.
 			handler.HandleMessage(ctx, msg)
 
-			if got := atomic.LoadInt64(&count); got != 1 {
-				t.Errorf("subscriber called %d times, want 1", got)
+			if got := atomic.LoadInt64(&count); got != 2 {
+				t.Errorf("subscriber called %d times, want 2", got)
 			}
 		})
 	}

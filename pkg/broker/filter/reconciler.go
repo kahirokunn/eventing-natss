@@ -19,9 +19,7 @@ package filter
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"sync"
-	"time"
 
 	"go.uber.org/zap"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
@@ -202,20 +200,10 @@ func (r *FilterReconciler) ReconcileTrigger(ctx context.Context, trigger *eventi
 		}
 	}
 
-	// Build no-retry config (JetStream handles retries via redelivery). Each
-	// request times out after the delivery timeout, which the Trigger
-	// reconciler keeps shorter than the consumer's AckWait.
-	requestTimeout := brokerutils.DeliveryTimeout(delivery)
-	var noRetryConfig = kncloudevents.RetryConfig{
-		RetryMax: 0,
-		CheckRetry: func(ctx context.Context, resp *http.Response, err error) (bool, error) {
-			return false, nil
-		},
-		Backoff: func(attemptNum int, resp *http.Response) time.Duration {
-			return 0
-		},
-		RequestTimeout: requestTimeout,
-	}
+	// Issue one request per subscriber attempt so the filter can measure
+	// each result and cancel the wait between requests on shutdown.
+	noRetryConfig := kncloudevents.NoRetries()
+	noRetryConfig.RequestTimeout = brokerutils.DeliveryTimeout(delivery)
 
 	// Subscribe to the trigger's consumer
 	err = r.consumerManager.SubscribeTrigger(

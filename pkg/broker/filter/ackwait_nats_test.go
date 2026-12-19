@@ -99,9 +99,22 @@ func TestConsumerAckWait_WaitsForControllerBeforeFetching(t *testing.T) {
 	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "ready-broker"), "ready-event")
 	require.Equal(t, "ready-event", receiveWithin(t, received, "waiting Trigger blocked another Trigger"))
 
-	updateAckWaitForTest(t, js, stream, consumer, brokerutils.ConsumerAckWait(0))
+	// A legacy consumer can have the right AckWait but still drop an
+	// interrupted first attempt. Wait for the controller to upgrade it.
+	info.Config.AckWait = brokerutils.ConsumerAckWait(0)
+	info.Config.MaxDeliver = 1
+	_, err = js.UpdateConsumer(stream, &info.Config)
+	require.NoError(t, err)
+	err = r.Reconcile(logCtx(), trigger.Namespace+"/"+trigger.Name)
+	requeue, _ = controller.IsRequeueKey(err)
+	require.True(t, requeue)
+	require.False(t, cm.HasSubscription(string(trigger.UID)))
+
+	info.Config.MaxDeliver = -1
+	_, err = js.UpdateConsumer(stream, &info.Config)
+	require.NoError(t, err)
 	require.NoError(t, r.Reconcile(logCtx(), trigger.Namespace+"/"+trigger.Name))
-	require.Equal(t, "waiting-event", receiveWithin(t, received, "stored event was not delivered after AckWait changed"))
+	require.Equal(t, "waiting-event", receiveWithin(t, received, "stored event was not delivered after consumer update"))
 	waitTimeoutMessageSettled(t, js, stream, consumer)
 	require.Empty(t, received)
 }
@@ -218,13 +231,6 @@ func TestConsumerAckWait_ShorterTimeoutPreservesInflightRequest(t *testing.T) {
 			cm, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, "", "",
 				&kncloudevents.RetryConfig{}, 20*time.Second, brokerutils.ConsumerAckWait(20*time.Second))
 			t.Cleanup(unblock)
-			// Leave room for redelivery so a missing progress update is visible
-			// as a second subscriber call rather than hidden by MaxDeliver.
-			info, err := js.ConsumerInfo(stream, consumer)
-			require.NoError(t, err)
-			info.Config.MaxDeliver = 3
-			_, err = js.UpdateConsumer(stream, &info.Config)
-			require.NoError(t, err)
 			publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "old-request")
 			start := receiveWithin(t, started, "old request did not start")
 			trigger := newTestTriggerWithSubscriber("default", "timeout-trigger", "timeout-broker", subscriber.URL)
@@ -263,7 +269,7 @@ func TestConsumerAckWait_ShorterTimeoutPreservesInflightRequest(t *testing.T) {
 	}
 }
 
-func TestConsumerAckWait_RetryChangesDoNotSkipDeadLetter(t *testing.T) {
+func TestBrokerRetryChangesApplyToNewDeliveries(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		oldRetries, newRetries int
@@ -272,7 +278,7 @@ func TestConsumerAckWait_RetryChangesDoNotSkipDeadLetter(t *testing.T) {
 	}{
 		{"reduce retries while waiting for longer timeout", 2, 0, time.Second, 20 * time.Second, false},
 		{"reduce retries during request", 2, 0, time.Second, 20 * time.Second, true},
-		{"increase retries before MaxDeliver", 0, 2, 20 * time.Second, time.Second, false},
+		{"increase retries without a consumer update", 0, 2, time.Second, time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts := make(chan struct{}, 8)
@@ -294,12 +300,6 @@ func TestConsumerAckWait_RetryChangesDoNotSkipDeadLetter(t *testing.T) {
 			cm, js, stream, consumer := subscribeTimeoutTest(t, sub.URL, "", "",
 				&kncloudevents.RetryConfig{RetryMax: tc.oldRetries}, tc.oldTimeout, brokerutils.ConsumerAckWait(tc.oldTimeout))
 			t.Cleanup(unblock)
-			// Exercise consumers created with a finite delivery cap.
-			before, err := js.ConsumerInfo(stream, consumer)
-			require.NoError(t, err)
-			before.Config.MaxDeliver = tc.oldRetries + 1
-			_, err = js.UpdateConsumer(stream, &before.Config)
-			require.NoError(t, err)
 			trigger := newTestTriggerWithSubscriber("default", "timeout-trigger", "timeout-broker", sub.URL)
 			trigger.UID = "timeout-trigger"
 			broker := newReadyTestBroker(trigger.Namespace, trigger.Spec.Broker, constants.BrokerClassName)
@@ -330,34 +330,35 @@ func TestConsumerAckWait_RetryChangesDoNotSkipDeadLetter(t *testing.T) {
 			r.enqueueBrokerTriggers(broker, func(obj interface{}) {
 				err = r.Reconcile(logCtx(), trigger.Namespace+"/"+trigger.Name)
 			})
-			requeue, _ := controller.IsRequeueKey(err)
-			require.True(t, requeue)
-			updateConsumer := func() {
-				info, err := js.ConsumerInfo(stream, consumer)
+			if tc.newTimeout > tc.oldTimeout {
+				requeue, _ := controller.IsRequeueKey(err)
+				require.True(t, requeue)
+			} else {
 				require.NoError(t, err)
-				info.Config.MaxDeliver = tc.newRetries + 1
-				info.Config.AckWait = brokerutils.ConsumerAckWait(tc.newTimeout)
-				_, err = js.UpdateConsumer(stream, &info.Config)
-				require.NoError(t, err)
-			}
-			if tc.newRetries == 0 {
-				updateConsumer()
 			}
 			if !tc.startBeforeUpdate {
 				publish()
 			}
 			unblock()
-			require.Equal(t, "during-update", receiveWithin(t, delivered, "failure skipped the dead letter sink"))
 			waitTimeoutMessageSettled(t, js, stream, consumer)
-			require.Empty(t, attempts)
+			if tc.startBeforeUpdate {
+				// The first request started without a sink and retains its
+				// original two retries even after the Broker update.
+				require.Len(t, attempts, tc.oldRetries)
+				require.Empty(t, delivered)
+			} else {
+				require.Len(t, attempts, tc.newRetries)
+				require.Equal(t, "during-update", receiveWithin(t, delivered, "failure skipped the dead letter sink"))
+			}
 
-			if tc.newRetries > 0 {
-				updateConsumer()
+			if tc.newTimeout > tc.oldTimeout {
+				updateAckWaitForTest(t, js, stream, consumer, brokerutils.ConsumerAckWait(tc.newTimeout))
 			}
 			require.NoError(t, r.ReconcileTrigger(logCtx(), trigger))
+			before := len(attempts)
 			publishStructuredCE(t, js, subject, "after-update")
 			require.Equal(t, "after-update", receiveWithin(t, delivered, "updated retry policy did not complete"))
-			require.Len(t, attempts, tc.newRetries+1)
+			require.Len(t, attempts, before+tc.newRetries+1)
 		})
 	}
 }

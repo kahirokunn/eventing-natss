@@ -836,8 +836,13 @@ func TestObservability_SpanAndMetricsEmitted(t *testing.T) {
 
 	setupStreamAndConsumer(t, js, namespace, brokerName, triggerUID)
 
+	var calls atomic.Int32
 	received := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		select {
 		case received <- struct{}{}:
 		default:
@@ -901,7 +906,8 @@ func TestObservability_SpanAndMetricsEmitted(t *testing.T) {
 	subscriberURL, _ := apis.ParseURL(srv.URL)
 	subscriber := duckv1.Addressable{URL: subscriberURL}
 
-	if err := cm.SubscribeTrigger(trigger, broker, subscriber, nil, nil, nil, nil); err != nil {
+	retry := &kncloudevents.RetryConfig{RetryMax: 1}
+	if err := cm.SubscribeTrigger(trigger, broker, subscriber, nil, nil, retry, nil); err != nil {
 		t.Fatalf("SubscribeTrigger: %v", err)
 	}
 
@@ -936,8 +942,12 @@ func TestObservability_SpanAndMetricsEmitted(t *testing.T) {
 
 	attrs := map[string]string{}
 	for _, a := range dispatchSpan.Attributes {
-		attrs[string(a.Key)] = a.Value.AsString()
+		attrs[string(a.Key)] = a.Value.String()
 	}
+	require.Equal(t, "1", attrs["delivery.attempt"])
+	require.Equal(t, "2", attrs["subscriber.attempt"])
+	require.Len(t, dispatchSpan.Events, 1)
+	require.Equal(t, "subscriber.retry", dispatchSpan.Events[0].Name)
 	if attrs["kn.trigger.name"] != "obs-trigger" {
 		t.Errorf("span kn.trigger.name = %q, want %q", attrs["kn.trigger.name"], "obs-trigger")
 	}

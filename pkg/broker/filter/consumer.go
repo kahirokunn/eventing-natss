@@ -387,8 +387,8 @@ func (m *ConsumerManager) SubscribeTrigger(
 
 	if existing != nil {
 		// A slow management request must not prolong an obsolete route.
-		// Apply decreases now and only raise limits after confirmation.
-		retry, noRetry := existing.handler.limitDelivery(retryConfig, noRetryConfig, nil)
+		// Only a longer request timeout needs confirmation from JetStream.
+		retry, noRetry := existing.handler.limitRequestTimeout(retryConfig, noRetryConfig)
 		existing.handler.Update(trigger, subscriber, brokerIngressURL, deadLetterSink, retry, noRetry)
 	}
 
@@ -404,24 +404,18 @@ func (m *ConsumerManager) SubscribeTrigger(
 		if noRetryConfig != nil {
 			timeout = noRetryConfig.RequestTimeout
 		}
-		var retries int
-		if retryConfig != nil {
-			retries = retryConfig.RetryMax
-		}
-		// A NAK on the consumer's last attempt would skip the dead letter sink.
+		// A newly started filter must not consume from an older durable
+		// that can still exhaust its delivery limit during an interruption.
 		required := brokerutils.ConsumerAckWait(timeout)
-		if info.Config.AckWait < required || (info.Config.MaxDeliver > 0 && retries >= info.Config.MaxDeliver) {
+		if info.Config.AckWait < required || info.Config.MaxDeliver > 0 {
 			logger.Infow("waiting for JetStream delivery settings",
 				zap.Duration("ack_wait", info.Config.AckWait), zap.Duration("required_ack_wait", required),
-				zap.Int("max_deliver", info.Config.MaxDeliver), zap.Int("retries", retries))
+				zap.Int("max_deliver", info.Config.MaxDeliver))
 			err = controller.NewRequeueAfter(time.Second)
 		}
 	}
 	if existing != nil {
-		if info != nil {
-			if err != nil {
-				retryConfig, noRetryConfig = existing.handler.limitDelivery(retryConfig, noRetryConfig, info)
-			}
+		if err == nil {
 			existing.handler.updateDeliveryLimits(retryConfig, noRetryConfig)
 		}
 
@@ -488,6 +482,9 @@ func (m *ConsumerManager) SubscribeTrigger(
 	if err != nil {
 		return fmt.Errorf("failed to create trigger handler: %w", err)
 	}
+
+	handler.conn = m.conn
+	handler.shutdownStarted = m.shutdownStarted
 
 	// Resolve per-trigger fetch parameters.
 	// Trigger annotations take precedence; absent or invalid values fall back
@@ -592,10 +589,9 @@ func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *
 //
 // Messages that Fetch returns are already delivered and their AckWait is
 // running, so the loop dispatches all of them even when it was stopped during
-// the Fetch. Dropping them would hold them until AckWait expires and spend one
-// of their delivery attempts. Only when ts.dispatchCtx is already canceled, so
-// no dispatch could finish, does the loop NAK them for redelivery once its
-// pull request has expired.
+// the Fetch. Dropping them would hold them until AckWait expires. If
+// ts.dispatchCtx is already canceled, the loop NAKs them for redelivery
+// once its pull request has expired.
 //
 // Spawned dispatches are tracked on the subscription-scoped inflight
 // WaitGroup, not a local one. The fetch loop itself does not wait on

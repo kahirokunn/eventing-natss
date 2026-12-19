@@ -384,7 +384,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 
 	// Give a following reply or dead letter request a fresh AckWait window.
 	// Ordinary acknowledgements and retries do not need this extra write.
-	if (protocol.IsACK(result) && config.brokerIngressURL != nil && len(dispatchInfo.ResponseBody) > 0) ||
+	if (protocol.IsACK(result) && config.brokerIngressURL != nil && hasReplyPayload(dispatchInfo)) ||
 		(!protocol.IsACK(result) && lastTry && config.deadLetterSink != nil) {
 		if err := msg.InProgress(); err != nil {
 			logger.Warnw("failed to extend AckWait before follow-up request", zap.Error(err))
@@ -575,23 +575,44 @@ func eventProcessingDeadlineExceeded(err error) bool {
 	return err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
 }
 
-// responseToEvent parses the subscriber's HTTP response into a CloudEvent.
-// Returns (nil, nil) if the response body is empty (e.g. 202 Accepted or empty 200).
+// Binary CloudEvents can carry all their attributes in HTTP headers and
+// have no data. A synthetic 500 from an interrupted read is not an empty reply.
+func hasReplyPayload(di *kncloudevents.DispatchInfo) bool {
+	return len(di.ResponseBody) > 0 || (di.ResponseCode >= 200 && di.ResponseCode < 300 &&
+		di.ResponseHeader.Get("Ce-Specversion") != "" &&
+		cehttp.NewMessage(di.ResponseHeader, nil).ReadEncoding() == binding.EncodingBinary)
+}
+
+// responseToEvent returns nil for a successful response without a CloudEvent.
 func responseToEvent(ctx context.Context, di *kncloudevents.DispatchInfo) (*cloudevents.Event, error) {
-	if len(di.ResponseBody) == 0 {
+	if !hasReplyPayload(di) {
 		return nil, nil
 	}
-	resp := &http.Response{
-		StatusCode: di.ResponseCode,
-		Header:     di.ResponseHeader,
-		Body:       io.NopCloser(bytes.NewReader(di.ResponseBody)),
+	var body io.ReadCloser
+	if len(di.ResponseBody) != 0 {
+		body = io.NopCloser(bytes.NewReader(di.ResponseBody))
 	}
-	msg := cehttp.NewMessageFromHttpResponse(resp)
+	msg := cehttp.NewMessage(di.ResponseHeader, body)
 	defer msg.Finish(nil)
-	if msg.ReadEncoding() == binding.EncodingUnknown {
+	switch msg.ReadEncoding() {
+	case binding.EncodingUnknown:
 		return nil, nil
+	case binding.EncodingBinary:
+		// Binary extension headers must name the attribute to decode.
+		if _, emptyName := di.ResponseHeader["Ce-"]; emptyName {
+			return nil, errors.New("missing CloudEvent reply attribute name")
+		}
 	}
-	return binding.ToEvent(ctx, msg)
+	event, err := binding.ToEvent(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		if err := event.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	return event, nil
 }
 
 // Cleanup releases resources

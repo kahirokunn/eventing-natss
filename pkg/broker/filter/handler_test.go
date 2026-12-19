@@ -754,6 +754,17 @@ func TestResponseToEvent(t *testing.T) {
 		}
 	})
 
+	t.Run("header-only reply must have the required attributes", func(t *testing.T) {
+		di := &kncloudevents.DispatchInfo{
+			ResponseCode:   http.StatusOK,
+			ResponseHeader: http.Header{"Ce-Specversion": []string{"1.0"}},
+		}
+		event, err := responseToEvent(ctx, di)
+		if err == nil || event != nil {
+			t.Fatalf("incomplete binary reply returned event %v, error %v", event, err)
+		}
+	})
+
 	t.Run("binary CloudEvent response is parsed", func(t *testing.T) {
 		di := &kncloudevents.DispatchInfo{
 			ResponseCode: http.StatusOK,

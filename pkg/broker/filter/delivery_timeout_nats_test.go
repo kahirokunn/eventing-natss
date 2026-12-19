@@ -234,3 +234,41 @@ func TestDeliveryTimeout_CanceledSubscriberStaysPending(t *testing.T) {
 	require.Zero(t, info.AckFloor.Stream)
 	require.Empty(t, deliveries, "canceled request must not go to the dead letter sink")
 }
+
+// A long dead letter backoff must not trigger subscriber redelivery. Once
+// shutdown interrupts delivery, JetStream must be able to redeliver again.
+func TestDeadLetterKeepsMessagePendingUntilShutdown(t *testing.T) {
+	s := natsTesting.RunBasicJetstreamServer()
+	defer natsTesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := natsTesting.JsClient(t, s)
+	defer conn.Close()
+
+	const ackWait = 400 * time.Millisecond
+	stream, consumer := setupStreamAndConsumer(t, js, "default", "dls-broker", "dls-trigger")
+	info, err := js.ConsumerInfo(stream, consumer)
+	require.NoError(t, err)
+	info.Config.AckWait = ackWait
+	_, err = js.UpdateConsumer(stream, &info.Config)
+	require.NoError(t, err)
+
+	subject := brokerutils.BrokerPublishSubjectName("default", "dls-broker")
+	sub, err := js.PullSubscribe(subject+".>", consumer, nats.Bind(stream, consumer))
+	require.NoError(t, err)
+	publishStructuredCE(t, js, subject, "dls-event")
+	msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
+	require.NoError(t, err)
+
+	ctx, shutdown := context.WithCancel(logCtx())
+	defer shutdown()
+	delivery, stop := deadLetterContext(ctx, msgs[0], ackWait)
+	defer stop()
+	_, err = sub.Fetch(1, nats.MaxWait(2*ackWait))
+	require.ErrorIs(t, err, nats.ErrTimeout)
+	require.NoError(t, delivery.Err())
+
+	shutdown()
+	receiveWithin(t, delivery.Done(), "dead letter delivery did not stop after shutdown")
+	redelivered, err := sub.Fetch(1, nats.MaxWait(2*time.Second))
+	require.NoError(t, err)
+	require.Equal(t, msgs[0].Data, redelivered[0].Data)
+}

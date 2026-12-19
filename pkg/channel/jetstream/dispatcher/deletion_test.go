@@ -68,4 +68,18 @@ func TestReconcileRetriesDurableDeletionAfterLocalClose(t *testing.T) {
 	require.ErrorIs(t, err, nats.ErrConsumerNotFound)
 	require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
 	require.Equal(t, 2, fault.attempts)
+
+	// A subscription can become desired again between the failed delete
+	// and its retry. It must regain a binding without deleting the durable.
+	cfg.Subscriptions = []Subscription{{UID: "worker"}}
+	require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
+	fault.attempts = 0
+	cfg.Subscriptions = nil
+	require.Error(t, d.ReconcileConsumers(ctx, cfg, true))
+	cfg.Subscriptions = []Subscription{{UID: "worker"}}
+	require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
+	require.NotNil(t, d.consumers["worker"])
+	require.Equal(t, 1, fault.attempts)
+	cfg.Subscriptions = nil
+	require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
 }

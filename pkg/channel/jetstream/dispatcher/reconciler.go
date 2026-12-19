@@ -87,12 +87,19 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, nc *v1alpha1.NatsJetStre
 		return err
 	}
 
-	if err := r.syncChannel(ctx, nc, true); err != nil {
-		logger.Errorw("failed to syncChannel", zap.Error(err))
+	syncErr := r.syncChannel(ctx, nc, true)
+	failures, ok := syncErr.(commonerr.SubscriberErrors)
+	if syncErr != nil && !ok && !errors.Is(syncErr, errConsumerPending) {
+		logger.Errorw("failed to syncChannel", zap.Error(syncErr))
+		return syncErr
+	}
+	if err := r.reconcileSubscriberStatuses(ctx, nc, failures); err != nil {
 		return err
 	}
-
-	return r.reconcileSubscriberStatuses(ctx, nc)
+	if syncErr != nil {
+		return controller.NewRequeueAfter(10 * time.Second)
+	}
+	return nil
 }
 
 func (r *Reconciler) reconcileOrphanedSubscriptions(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel) error {
@@ -164,9 +171,13 @@ func (r *Reconciler) reconcileOrphanedSubscriptions(ctx context.Context, nc *v1a
 	return nil
 }
 
-func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel) error {
+func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel, failures commonerr.SubscriberErrors) error {
 	logger := logging.FromContext(ctx)
 	after := nc.DeepCopy()
+	failed := make(map[string]error, len(failures))
+	for _, failure := range failures {
+		failed[failure.UID] = failure.Err
+	}
 	after.Status.Subscribers = make([]v1.SubscriberStatus, len(nc.Spec.Subscribers))
 	for i, s := range nc.Spec.Subscribers {
 		slog := logger.With(zap.String("sub_uid", string(s.UID)))
@@ -178,6 +189,11 @@ func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alph
 			Ready:              corev1.ConditionUnknown,
 		}
 
+		if err := failed[string(s.UID)]; err != nil {
+			after.Status.Subscribers[i].Ready = corev1.ConditionFalse
+			after.Status.Subscribers[i].Message = err.Error()
+			continue
+		}
 		_, err := r.js.ConsumerInfo(r.streamNameFunc(nc), r.consumerNameFunc(string(s.UID)))
 		if err != nil {
 			after.Status.Subscribers[i].Ready = corev1.ConditionFalse
@@ -328,6 +344,12 @@ func (r *Reconciler) syncChannel(ctx context.Context, nc *v1alpha1.NatsJetStream
 
 	// Update dispatcher side
 	err := r.dispatcher.ReconcileConsumers(logging.WithLogger(ctx, logger), config, isLeader)
+	if errors.Is(err, errConsumerPending) {
+		if isLeader {
+			return err
+		}
+		return controller.NewRequeueAfter(10 * time.Second)
+	}
 	if err != nil {
 		logger.Errorw("failure occurred during reconcile consumers", zap.Error(err))
 
@@ -337,11 +359,13 @@ func (r *Reconciler) syncChannel(ctx context.Context, nc *v1alpha1.NatsJetStream
 					nc,
 					corev1.EventTypeWarning,
 					ReasonJetstreamConsumerFailed,
-					fmt.Sprintf("Failed to create subscriber for UID: %s: %s", subErr.UID, subErr.Err.Error()),
+					fmt.Sprintf("Failed to reconcile subscriber for UID: %s: %s", subErr.UID, subErr.Err.Error()),
 				)
 			}
 
-			// don't let the controller report extra information due to subscriber error, just requeue in 10 seconds.
+			if isLeader {
+				return errs
+			}
 			return controller.NewRequeueAfter(10 * time.Second)
 		}
 

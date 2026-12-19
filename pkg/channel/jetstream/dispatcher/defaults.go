@@ -81,8 +81,17 @@ func buildConsumerConfig(ctx context.Context, config *ChannelConfig, consumerNam
 	return consumerConfig
 }
 
+func consumerAckWait(template *v1alpha1.ConsumerConfigTemplate, retry *kncloudevents.RetryConfig) time.Duration {
+	if retry != nil && retry.RequestTimeout > 0 {
+		return retry.RequestTimeout + 500*time.Millisecond
+	}
+	if template != nil {
+		return template.AckWait.Duration
+	}
+	return 0
+}
+
 func buildPushConsumerConfig(consumerName, deliverSubject string, template *v1alpha1.ConsumerConfigTemplate, retryConfig *kncloudevents.RetryConfig) *nats.ConsumerConfig {
-	const jitter = time.Millisecond * 500
 	consumerConfig := nats.ConsumerConfig{
 		Durable:        consumerName,
 		DeliverGroup:   consumerName,
@@ -90,15 +99,8 @@ func buildPushConsumerConfig(consumerName, deliverSubject string, template *v1al
 		AckPolicy:      nats.AckExplicitPolicy,
 	}
 
-	if template != nil {
-		consumerConfig.AckWait = template.AckWait.Duration
-	}
-
+	consumerConfig.AckWait = consumerAckWait(template, retryConfig)
 	if retryConfig != nil {
-		if retryConfig.RequestTimeout > 0 {
-			consumerConfig.AckWait = retryConfig.RequestTimeout + jitter
-		}
-
 		consumerConfig.MaxDeliver = retryConfig.RetryMax + 1
 	}
 
@@ -121,7 +123,6 @@ func buildPushConsumerConfig(consumerName, deliverSubject string, template *v1al
 }
 
 func buildPullConsumerConfig(consumerName string, template *v1alpha1.ConsumerConfigTemplate, retryConfig *kncloudevents.RetryConfig) *nats.ConsumerConfig {
-	const jitter = time.Millisecond * 500
 
 	consumerConfig := nats.ConsumerConfig{
 		Name:      consumerName,
@@ -129,15 +130,8 @@ func buildPullConsumerConfig(consumerName string, template *v1alpha1.ConsumerCon
 		AckPolicy: nats.AckExplicitPolicy,
 	}
 
-	if template != nil {
-		consumerConfig.AckWait = template.AckWait.Duration
-	}
-
+	consumerConfig.AckWait = consumerAckWait(template, retryConfig)
 	if retryConfig != nil {
-		if retryConfig.RequestTimeout > 0 {
-			consumerConfig.AckWait = retryConfig.RequestTimeout + jitter
-		}
-
 		consumerConfig.MaxDeliver = retryConfig.RetryMax + 1
 	}
 

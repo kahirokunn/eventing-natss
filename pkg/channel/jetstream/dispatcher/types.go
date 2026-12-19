@@ -68,7 +68,35 @@ func (cc ChannelConfig) SubscriptionsUIDs() []string {
 type Subscription struct {
 	UID types.UID
 	fanout.Subscription
-	PullSubscription *PullSubscription
+	PullSubscription       *PullSubscription
+	ackWait                time.Duration
+	maxDeliverUntilRefresh int
+}
+
+// Keep routing changes independent of a failed JetStream update. A smaller
+// retry budget must take effect before the server lowers MaxDeliver.
+func (s Subscription) withDeliveryLimits(previous Subscription, config *ChannelConfig) Subscription {
+	if s.ackWait != 0 {
+		return s
+	}
+	s.ackWait = min(previous.ackWait, s.effectiveAckWait(config))
+	return s.withMaxDeliver(previous.maxDeliverUntilRefresh)
+}
+
+// The leader can lower MaxDeliver before the next refresh. Keep the
+// smaller of the observed and requested limits in case a sink is added
+// while ConsumerInfo is unavailable.
+func (s Subscription) withMaxDeliver(limit int) Subscription {
+	if s.RetryConfig != nil && (limit <= 0 || s.RetryConfig.RetryMax+1 < limit) {
+		limit = s.RetryConfig.RetryMax + 1
+	}
+	s.maxDeliverUntilRefresh = limit
+	if s.DeadLetter != nil && limit > 0 && s.RetryConfig != nil && s.RetryConfig.RetryMax >= limit {
+		retry := *s.RetryConfig
+		retry.RetryMax = limit - 1
+		s.RetryConfig = &retry
+	}
+	return s
 }
 
 type PullSubscription struct {
@@ -111,4 +139,12 @@ func NewSubscriberStatusSkipped(uid types.UID) SubscriberStatus {
 
 func NewSubscriberStatusError(uid types.UID, err error) SubscriberStatus {
 	return SubscriberStatus{UID: uid, Type: SubscriberStatusTypeError, Error: err}
+}
+
+// JetStream defaults to 30 seconds for explicit acknowledgements.
+func (s Subscription) effectiveAckWait(config *ChannelConfig) time.Duration {
+	if wait := consumerAckWait(config.ConsumerConfigTemplate, s.RetryConfig); wait > 0 {
+		return wait
+	}
+	return 30 * time.Second
 }

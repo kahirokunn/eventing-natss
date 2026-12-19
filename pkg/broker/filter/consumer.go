@@ -576,6 +576,7 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 	// generation's values are fixed for the loop's lifetime.
 	done, sem := ts.done, ts.sem
 	fetchBatchSize, fetchTimeout := ts.fetchBatchSize, ts.fetchTimeout
+	var lastUnavailableWarning time.Time
 	defer close(done)
 
 	for {
@@ -620,11 +621,23 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				continue
 			}
-			if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrConsumerDeleted) || errors.Is(err, nats.ErrBadSubscription) {
+			if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrBadSubscription) {
 				logger.Warnw("subscription closed, stopping fetch loop", zap.Error(err))
 				return
 			}
-			logger.Errorw("error fetching messages", zap.Error(err))
+			// A bound pull subscription addresses the durable by name. Keep
+			// pulling across recreation, until the Trigger itself is removed.
+			if errors.Is(err, nats.ErrConsumerDeleted) {
+				// Trigger deletion normally removes the durable first.
+				logger.Debugw("consumer deleted during fetch", zap.Error(err))
+			} else if errors.Is(err, nats.ErrNoResponders) {
+				if time.Since(lastUnavailableWarning) >= time.Minute {
+					logger.Warnw("waiting for the consumer to become available", zap.Error(err))
+					lastUnavailableWarning = time.Now()
+				}
+			} else {
+				logger.Errorw("error fetching messages", zap.Error(err))
+			}
 			select {
 			case <-time.After(200 * time.Millisecond):
 			case <-stopCtx.Done():
@@ -633,6 +646,10 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 			continue
 		}
 
+		if !lastUnavailableWarning.IsZero() {
+			logger.Infow("consumer delivery resumed")
+			lastUnavailableWarning = time.Time{}
+		}
 		if ts.dispatchCtx.Err() != nil {
 			nakUndispatched(msgs, time.Until(requestDeadline), logger)
 			return

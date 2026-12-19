@@ -16,6 +16,8 @@ limitations under the License.
 
 package resources
 
+import "knative.dev/pkg/kmeta"
+
 const (
 	// BrokerLabelKey is the label key for broker resources
 	BrokerLabelKey = "eventing.knative.dev/broker"
@@ -44,7 +46,7 @@ const (
 
 // FilterName returns the name of the filter deployment/service for a broker
 func FilterName(brokerName string) string {
-	return brokerName + "-broker-filter"
+	return kmeta.ChildName(brokerName, "-broker-filter")
 }
 
 // BrokerLabels returns labels for broker-related resources

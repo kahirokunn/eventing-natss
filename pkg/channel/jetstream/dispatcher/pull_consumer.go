@@ -82,6 +82,8 @@ type PullConsumer struct {
 	sub   Subscription
 	subMu sync.RWMutex
 
+	stopping    <-chan struct{}
+	deliveries  context.Context
 	lifecycleMu sync.Mutex
 	started     bool
 	closing     chan struct{}
@@ -142,28 +144,48 @@ func (c *PullConsumer) Start() error {
 	if err := c.checkStart(); err != nil {
 		return err
 	}
-	defer close(c.closed)
 
-	ctx := logging.WithLogger(context.Background(), c.logger)
+	parent := c.deliveries
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx := logging.WithLogger(parent, c.logger)
 
 	var wg sync.WaitGroup
 
-	// wait for handlers to finish
-	defer wg.Wait()
-
-	// all messages are attached with this ctx, upon closing the consumer, we will cancel this ctx
-	// so that all pending messages are cancelled. This should cause any pending requests be
-	// cancelled (which also results in a nack) and the batch to be drained.
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	defer func() {
+		finish := func() {
+			wg.Wait()
+			cancel()
+			close(c.closed)
+		}
+		select {
+		case <-c.stopping:
+			// Release reconciliation so other consumers can start draining.
+			// Close waits on c.closed along with the other local bindings.
+			go func() {
+				c.drainPending(ctx, &wg)
+				finish()
+			}()
+		default:
+			cancel()
+			finish()
+		}
+	}()
 
 	for {
+		select {
+		case <-c.stopping:
+			return nil
+		default:
+		}
 		batch, err := c.natsConsumer.FetchBatch(FetchBatchSize, nats.MaxWait(c.sub.PullSubscription.FetchMaxWait))
 		if err != nil {
 			c.logger.Errorw("Failed to fetch messages", zap.Error(err), zap.String("consumer", c.sub.Name))
 		}
 
-		if err := c.consumeMessages(ctx, batch, &wg); err != nil {
+		if err := c.consumeMessages(ctx, batch, &wg, c.stopping); err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
@@ -173,12 +195,53 @@ func (c *PullConsumer) Start() error {
 	}
 }
 
-// consumeMessages consumes messages from the batch and forwards them to the queue. The enqueued
-// message includes a context which will cancel after the AckWait duration of the consumer.
-//
-// This method returns once the MessageBatch has been consumed, or upon a call to Consumer.Close.
-// Returning as a result of Consumer.Close results in an io.EOF error.
-func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBatch, wg *sync.WaitGroup) error {
+// A response that arrives after a fetch deadline can still be queued in
+// the local subscription. Drain first so FetchBatch reads only that queue
+// without requesting more messages from the server.
+func (c *PullConsumer) drainPending(ctx context.Context, wg *sync.WaitGroup) {
+	closed := c.natsConsumer.StatusChanged(nats.SubscriptionClosed)
+	if !c.natsConsumer.IsDraining() && c.natsConsumer.IsValid() {
+		if err := c.natsConsumer.Drain(); err != nil {
+			c.logger.Warnw("failed to drain pull consumer", zap.Error(err))
+			return
+		}
+	}
+	// Drain is asynchronous. An empty queue can still receive a late
+	// response until NATS confirms that the subscription is closed.
+	for {
+		pending, _, err := c.natsConsumer.Pending()
+		if err != nil {
+			return
+		}
+		if pending > 0 {
+			batch, err := c.natsConsumer.FetchBatch(pending)
+			switch {
+			case errors.Is(err, nats.ErrSubscriptionClosed):
+				// FetchBatch filters status messages. An empty batch while
+				// draining does not mean the server has finished sending.
+			case err != nil:
+				c.logger.Warnw("failed to read pending pull messages", zap.Error(err))
+				return
+			default:
+				if err := c.consumeMessages(ctx, batch, wg, nil); err != nil {
+					c.logger.Warnw("failed to consume pending pull messages", zap.Error(err))
+					return
+				}
+			}
+		}
+		select {
+		case <-closed:
+			return
+		case <-ctx.Done():
+			return
+		case <-time.After(FetchMaxWaitDefault):
+		}
+	}
+}
+
+// consumeMessages finishes the batch during shutdown. Explicit unsubscribe
+// stops processing immediately and returns io.EOF.
+func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBatch, wg *sync.WaitGroup, stopping <-chan struct{}) error {
 	for {
 		select {
 		case natsMsg, ok := <-batch.Messages():
@@ -199,6 +262,14 @@ func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBa
 					logging.FromContext(ctx).Errorw("failed to finish message", zap.Error(err))
 				}
 			}()
+		case <-stopping:
+			// Drain the local binding so JetStream stops fulfilling the
+			// outstanding fetch. Keep consuming already buffered deliveries.
+			stopping = nil
+			if err := c.natsConsumer.Drain(); err != nil {
+				c.logger.Warnw("failed to drain pull consumer", zap.Error(err))
+				return io.EOF
+			}
 		case <-c.closing:
 			return io.EOF
 		}
@@ -327,7 +398,13 @@ func (c *PullConsumer) Close() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
-	close(c.closing)
+	select {
+	case <-c.stopping:
+		// The fetch loop drains its current batch during process shutdown.
+		// An unsubscribe signal would let it skip buffered deliveries.
+	default:
+		close(c.closing)
+	}
 
 	<-c.closed
 

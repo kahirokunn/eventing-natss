@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"os"
 
 	"knative.dev/pkg/configmap"
@@ -44,5 +45,14 @@ func main() {
 	// nats-config is volume mounted so initialize the fsloader
 	ctx = fsloader.WithLoader(ctx, configmap.Load)
 
-	sharedmain.MainWithContext(ctx, component, dispatcher.NewController)
+	// Keep the controller's telemetry providers alive until deliveries finish.
+	controllers, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var runtime dispatcher.Runtime
+	shutdown := func() {
+		runtime.Shutdown()
+		cancel()
+	}
+	context.AfterFunc(ctx, shutdown)
+	sharedmain.MainWithContext(controllers, component, runtime.NewController)
+	shutdown()
 }
